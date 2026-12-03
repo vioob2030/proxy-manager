@@ -1,0 +1,586 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Official-spec AnyTLS (anytls/anytls-go) one-click installer & manager.
+# Reference:
+#   - https://github.com/anytls/anytls-go
+#   - https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md
+#   - https://github.com/anytls/anytls-go/blob/main/cmd/server/main.go
+
+PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin
+export PATH
+
+SCRIPT_VERSION="1.0.0"
+ANYTLS_REPO="anytls/anytls-go"
+ANYTLS_BIN="/usr/local/bin/anytls-server"
+ANYTLS_DIR="/etc/anytls"
+ANYTLS_ENV="${ANYTLS_DIR}/config.env"
+ANYTLS_VER_FILE="${ANYTLS_DIR}/version"
+ANYTLS_SERVICE="/etc/systemd/system/anytls-server.service"
+
+GREEN='\033[32m'
+YELLOW='\033[33m'
+RED='\033[31m'
+CYAN='\033[36m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+info(){ echo -e "${GREEN}[INFO]${RESET} $*"; }
+warn(){ echo -e "${YELLOW}[WARN]${RESET} $*" >&2; }
+err(){ echo -e "${RED}[ERROR]${RESET} $*" >&2; }
+fatal(){ err "$*"; exit 1; }
+exists(){ command -v "$1" >/dev/null 2>&1; }
+
+require_root(){ [[ ${EUID} -eq 0 ]] || fatal "请使用 root 权限运行。"; }
+require_systemd(){ exists systemctl || fatal "当前系统不支持 systemd，无法托管 anytls-server 服务。"; }
+
+detect_arch(){
+  local m
+  m="$(uname -m)"
+  case "${m}" in
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    *) fatal "暂不支持的系统架构: ${m}（官方 anytls-go 提供 linux_amd64 / linux_arm64）" ;;
+  esac
+}
+
+ensure_deps(){
+  local missing=()
+  for cmd in curl unzip openssl python3; do
+    exists "${cmd}" || missing+=("${cmd}")
+  done
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    return 0
+  fi
+  info "正在安装缺少的基础依赖: ${missing[*]}"
+  if exists apt-get; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y --no-install-recommends ca-certificates curl unzip openssl python3
+  elif exists dnf; then
+    dnf install -y ca-certificates curl unzip openssl python3
+  elif exists yum; then
+    yum install -y ca-certificates curl unzip openssl python3
+  elif exists apk; then
+    apk add --no-cache ca-certificates curl unzip openssl python3 bash
+  elif exists zypper; then
+    zypper --non-interactive install ca-certificates curl unzip openssl python3
+  elif exists pacman; then
+    pacman -Sy --noconfirm ca-certificates curl unzip openssl python
+  else
+    fatal "未识别包管理器，请手动安装: ${missing[*]}"
+  fi
+}
+
+latest_release_tag(){
+  if [[ -n "${ANYTLS_VERSION:-}" ]]; then
+    echo "${ANYTLS_VERSION}"
+    return 0
+  fi
+  local tag
+  tag="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 \
+    "https://api.github.com/repos/${ANYTLS_REPO}/releases/latest" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
+  [[ -n "${tag}" ]] || fatal "无法从 GitHub 获取 anytls-go 最新版本号，可通过环境变量 ANYTLS_VERSION=v0.0.13 手动指定。"
+  echo "${tag}"
+}
+
+download_and_install_binary(){
+  local tag="$1"
+  local ver="${tag#v}"
+  local arch url tmpdir zip_path bin_found
+  arch="$(detect_arch)"
+  url="https://github.com/${ANYTLS_REPO}/releases/download/${tag}/anytls_${ver}_linux_${arch}.zip"
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "${tmpdir}"' RETURN
+
+  zip_path="${tmpdir}/anytls.zip"
+  info "正在下载官方 anytls-go ${tag} (${arch})..."
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 "${url}" -o "${zip_path}"
+  [[ -s "${zip_path}" ]] || fatal "下载的压缩包为空: ${url}"
+
+  unzip -qo "${zip_path}" -d "${tmpdir}/extract"
+  bin_found="$(find "${tmpdir}/extract" -type f -name 'anytls-server' | head -n 1 || true)"
+  [[ -n "${bin_found}" && -f "${bin_found}" ]] || fatal "压缩包中未找到 anytls-server 可执行文件。"
+
+  install -m 0755 "${bin_found}" "${ANYTLS_BIN}"
+  mkdir -p "${ANYTLS_DIR}"
+  chmod 0700 "${ANYTLS_DIR}"
+  printf '%s\n' "${tag}" > "${ANYTLS_VER_FILE}"
+  info "已安装 ${ANYTLS_BIN} (${tag})"
+}
+
+detect_public_ip(){
+  local ip
+  for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
+    ip="$(curl -fsS4 --connect-timeout 4 --max-time 6 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "${ip}" ]]; then
+      echo "${ip}"
+      return 0
+    fi
+  done
+  echo "YOUR_SERVER_IP"
+}
+
+gen_password(){
+  openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 24
+}
+
+load_env(){
+  [[ -f "${ANYTLS_ENV}" ]] || return 0
+  # Safe systemd EnvironmentFile parser (immune to $, backticks, quotes, backslashes)
+  local key val
+  while IFS= read -r -d '' key && IFS= read -r -d '' val; do
+    case "${key}" in
+      LISTEN_ADDR|LISTEN_PORT|PASSWORD|PUBLIC_HOST|SNI|NODE_NAME|PADDING_SCHEME_FILE)
+        printf -v "${key}" '%s' "${val}"
+        ;;
+    esac
+  done < <(python3 - "${ANYTLS_ENV}" << 'PY'
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\r\n")
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            out, i, inner = [], 0, v[1:-1]
+            while i < len(inner):
+                if inner[i] == "\\" and i + 1 < len(inner):
+                    out.append(inner[i + 1])
+                    i += 2
+                else:
+                    out.append(inner[i])
+                    i += 1
+            v = "".join(out)
+        sys.stdout.write(k + "\0" + v + "\0")
+PY
+  )
+}
+
+save_env(){
+  mkdir -p "${ANYTLS_DIR}"
+  chmod 0700 "${ANYTLS_DIR}"
+  python3 - "${ANYTLS_ENV}" \
+    "${LISTEN_ADDR}" "${LISTEN_PORT}" "${PASSWORD}" \
+    "${PUBLIC_HOST}" "${SNI}" "${NODE_NAME}" "${PADDING_SCHEME_FILE}" << 'PY'
+import os, sys
+env_path = sys.argv[1]
+keys = ["LISTEN_ADDR", "LISTEN_PORT", "PASSWORD", "PUBLIC_HOST", "SNI", "NODE_NAME", "PADDING_SCHEME_FILE"]
+vals = sys.argv[2:9]
+lines = []
+for k, v in zip(keys, vals):
+    if "\n" in v or "\r" in v:
+        raise SystemExit(f"配置项 {k} 不能包含换行符")
+    esc = v.replace("\\", "\\\\").replace('"', '\\"')
+    lines.append(f'{k}="{esc}"\n')
+tmp = f"{env_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(lines)
+os.chmod(tmp, 0o600)
+os.replace(tmp, env_path)
+PY
+}
+
+stage_padding_scheme(){
+  local src="$1"
+  local dst="${ANYTLS_DIR}/padding-scheme.txt"
+  if [[ -z "${src}" ]]; then
+    rm -f "${dst}"
+    echo ""
+    return 0
+  fi
+  [[ -r "${src}" ]] || fatal "指定的 padding-scheme 文件不可读: ${src}"
+  mkdir -p "${ANYTLS_DIR}"
+  chmod 0700 "${ANYTLS_DIR}"
+  if [[ "$(readlink -f "${src}")" != "$(readlink -f "${dst}" 2>/dev/null || echo "${dst}")" ]]; then
+    install -m 0600 "${src}" "${dst}"
+  fi
+  echo "${dst}"
+}
+open_tcp_firewall(){
+  local port="$1"
+  if exists ufw && ufw status 2>/dev/null | head -n 1 | grep -qi active; then
+    ufw allow "${port}/tcp" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if exists firewall-cmd && [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
+    firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    return 0
+  fi
+  if exists iptables; then
+    iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "${port}" -j ACCEPT || true
+  fi
+}
+
+write_systemd_unit(){
+  load_env
+  local exec_cmd="${ANYTLS_BIN} -l \"\${LISTEN_ADDR}\" -p \"\${PASSWORD}\""
+  if [[ -n "${PADDING_SCHEME_FILE:-}" ]]; then
+    exec_cmd="${exec_cmd} -padding-scheme \"\${PADDING_SCHEME_FILE}\""
+  fi
+
+  cat > "${ANYTLS_SERVICE}" <<EOF
+[Unit]
+Description=AnyTLS Official Reference Server (anytls-go)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=${ANYTLS_ENV}
+ExecStart=${exec_cmd}
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable anytls-server.service >/dev/null 2>&1 || true
+}
+
+check_port_available(){
+  local port="$1"
+  if exists ss; then
+    if ss -lntH 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${port}$"; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+install_anytls(){
+  require_root
+  require_systemd
+  ensure_deps
+
+  local default_port="8443"
+  local default_host default_pass default_sni="www.bing.com" default_name="AnyTLS"
+  default_host="$(detect_public_ip)"
+  default_pass="$(gen_password)"
+
+  local input_port input_host input_pass input_sni input_name input_padding=""
+  if [[ "${ANYTLS_NONINTERACTIVE:-0}" == "1" ]]; then
+    input_port="${ANYTLS_PORT:-${default_port}}"
+    input_host="${ANYTLS_HOST:-${default_host}}"
+    input_pass="${ANYTLS_PASSWORD:-${default_pass}}"
+    input_sni="${ANYTLS_SNI:-${default_sni}}"
+    input_name="${ANYTLS_NODE_NAME:-${default_name}}"
+    input_padding="${ANYTLS_PADDING_SCHEME:-}"
+  else
+    echo -e "\n${BOLD}${CYAN}=== 安装官方 AnyTLS (anytls-go) ===${RESET}"
+    echo "提示：Hysteria2 占用 443/udp，AnyTLS 仅监听 TCP，默认 8443/tcp（如 443/tcp 未被占用也可用 443）。"
+    read -r -p "监听端口 [默认 ${default_port}]: " input_port
+    input_port="${input_port:-${default_port}}"
+    read -r -p "服务器公网 IP 或域名 [默认 ${default_host}]: " input_host
+    input_host="${input_host:-${default_host}}"
+    read -r -p "连接密码 [留空自动生成随机强密码]: " input_pass
+    input_pass="${input_pass:-${default_pass}}"
+    read -r -p "伪装 SNI（客户端填写，留空默认 ${default_sni}）: " input_sni
+    input_sni="${input_sni:-${default_sni}}"
+    read -r -p "节点显示名称 [默认 ${default_name}]: " input_name
+    input_name="${input_name:-${default_name}}"
+    read -r -p "自定义 padding-scheme 文件路径 [留空使用官方默认]: " input_padding
+  fi
+
+  [[ "${input_port}" =~ ^[0-9]+$ ]] && (( input_port >= 1 && input_port <= 65535 )) || fatal "无效端口: ${input_port}"
+  if [[ -n "${input_padding}" && ! -r "${input_padding}" ]]; then
+    fatal "指定的 padding-scheme 文件不可读: ${input_padding}"
+  fi
+
+  if ! check_port_available "${input_port}"; then
+    warn "检测到 TCP ${input_port} 当前已被其他进程监听，如果启动失败请更换端口。"
+  fi
+
+  local tag
+  tag="$(latest_release_tag)"
+  download_and_install_binary "${tag}"
+
+  LISTEN_ADDR="0.0.0.0:${input_port}"
+  LISTEN_PORT="${input_port}"
+  PASSWORD="${input_pass}"
+  PUBLIC_HOST="${input_host}"
+  SNI="${input_sni}"
+  NODE_NAME="${input_name}"
+  PADDING_SCHEME_FILE="$(stage_padding_scheme "${input_padding}")"
+
+  save_env
+  write_systemd_unit
+  open_tcp_firewall "${LISTEN_PORT}"
+
+  systemctl restart anytls-server.service
+  sleep 1
+  if systemctl is-active --quiet anytls-server.service; then
+    info "AnyTLS 服务已启动并设为开机自启！"
+    show_client_info
+  else
+    err "AnyTLS 启动失败，请查看日志："
+    journalctl -u anytls-server.service -n 20 --no-pager || true
+    exit 1
+  fi
+}
+
+update_anytls(){
+  require_root
+  require_systemd
+  ensure_deps
+  local current="未安装" latest
+  [[ -f "${ANYTLS_VER_FILE}" ]] && current="$(cat "${ANYTLS_VER_FILE}")"
+  latest="$(latest_release_tag)"
+  info "当前版本: ${current} | 官方最新: ${latest}"
+  if [[ "${current}" == "${latest}" && -x "${ANYTLS_BIN}" ]]; then
+    info "当前已是官方最新版本 ${latest}。"
+    return 0
+  fi
+  download_and_install_binary "${latest}"
+  if [[ -f "${ANYTLS_SERVICE}" ]]; then
+    systemctl restart anytls-server.service
+    info "AnyTLS 内核已更新至 ${latest} 并重启服务。"
+  fi
+}
+
+show_client_info(){
+  [[ -f "${ANYTLS_ENV}" ]] || fatal "尚未初始化 AnyTLS，请先执行安装。"
+  load_env
+  local ver="未知"
+  [[ -f "${ANYTLS_VER_FILE}" ]] && ver="$(cat "${ANYTLS_VER_FILE}")"
+
+  python3 - "${PUBLIC_HOST}" "${LISTEN_PORT}" "${PASSWORD}" "${SNI}" "${NODE_NAME}" "${ver}" << 'PY'
+import ipaddress
+import json
+import sys
+from urllib.parse import quote
+
+host, port, password, sni, name, ver = sys.argv[1:7]
+
+def is_ip(val: str) -> bool:
+    try:
+        ipaddress.ip_address(val.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+host_uri = host
+try:
+    ip_obj = ipaddress.ip_address(host.strip("[]"))
+    if ip_obj.version == 6:
+        host_uri = f"[{ip_obj.compressed}]"
+except ValueError:
+    pass
+
+# Official URI format per https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md
+# anytls://[auth@]hostname[:port]/?[key=value]&[key=value]...#fragment
+enc_pass = quote(password, safe="")
+enc_name = quote(name, safe="")
+params = []
+if sni and not is_ip(sni):
+    params.append(f"sni={quote(sni, safe='')}")
+# Official anytls-go reference server generates an in-memory self-signed cert -> insecure=1
+params.append("insecure=1")
+query = "&".join(params)
+uri = f"anytls://{enc_pass}@{host_uri}:{port}/?{query}#{enc_name}"
+
+print("\n=== AnyTLS 节点信息（官方 URI 规范）===")
+print(f"内核版本 : {ver} (anytls/anytls-go)")
+print(f"监听端口 : {port}/tcp")
+print(f"连接地址 : {host}:{port}")
+print(f"认证密码 : {password}")
+print(f"SNI      : {sni or '(未设置)'}")
+print("TLS 说明 : 官方 anytls-server 内置自签证书，客户端需允许 insecure=1")
+print("\n[1] 官方标准分享链接 (Shadowrocket / Stash / Loon / v2rayN / anytls-client):")
+print(uri)
+
+print("\n[2] Mihomo (Clash.Meta) 节点配置片段:")
+print(f"""- name: "{name}"
+  type: anytls
+  server: {host}
+  port: {port}
+  password: "{password}"
+  sni: {sni or host}
+  skip-cert-verify: true
+  udp: true""")
+
+sb = {
+    "type": "anytls",
+    "tag": name,
+    "server": host.strip("[]"),
+    "server_port": int(port),
+    "password": password,
+    "tls": {
+        "enabled": True,
+        "server_name": sni if (sni and not is_ip(sni)) else host.strip("[]"),
+        "insecure": True,
+    },
+}
+print("\n[3] sing-box (1.12+) 节点配置片段:")
+print(json.dumps(sb, ensure_ascii=False, indent=2))
+PY
+}
+
+edit_config(){
+  require_root
+  require_systemd
+  [[ -f "${ANYTLS_ENV}" ]] || fatal "尚未安装 AnyTLS，请先执行安装。"
+  load_env
+
+  echo -e "\n${BOLD}=== 修改 AnyTLS 配置（直接回车保持原值）===${RESET}"
+  read -r -p "监听端口 [${LISTEN_PORT}]: " new_port
+  read -r -p "公网地址 [${PUBLIC_HOST}]: " new_host
+  read -r -p "连接密码 [当前已设置，输入新密码或留空保持]: " new_pass
+  read -r -p "SNI [${SNI}]: " new_sni
+  read -r -p "节点名称 [${NODE_NAME}]: " new_name
+  read -r -p "padding-scheme 路径 [${PADDING_SCHEME_FILE:-默认}，输入 none 清除]: " new_padding
+
+  LISTEN_PORT="${new_port:-${LISTEN_PORT}}"
+  [[ "${LISTEN_PORT}" =~ ^[0-9]+$ ]] && (( LISTEN_PORT >= 1 && LISTEN_PORT <= 65535 )) || fatal "无效端口: ${LISTEN_PORT}"
+  LISTEN_ADDR="0.0.0.0:${LISTEN_PORT}"
+  PUBLIC_HOST="${new_host:-${PUBLIC_HOST}}"
+  PASSWORD="${new_pass:-${PASSWORD}}"
+  SNI="${new_sni:-${SNI}}"
+  NODE_NAME="${new_name:-${NODE_NAME}}"
+  if [[ "${new_padding}" == "none" ]]; then
+    PADDING_SCHEME_FILE="$(stage_padding_scheme "")"
+  elif [[ -n "${new_padding}" ]]; then
+    PADDING_SCHEME_FILE="$(stage_padding_scheme "${new_padding}")"
+  fi
+
+  save_env
+  write_systemd_unit
+  open_tcp_firewall "${LISTEN_PORT}"
+  systemctl restart anytls-server.service
+  info "配置已更新并重启 anytls-server。"
+  show_client_info
+}
+
+show_status(){
+  echo "=== AnyTLS (anytls-go) 状态 ==="
+  if [[ -x "${ANYTLS_BIN}" ]]; then
+    local ver="未知"
+    [[ -f "${ANYTLS_VER_FILE}" ]] && ver="$(cat "${ANYTLS_VER_FILE}")"
+    echo "内核版本       : ${ver} (${ANYTLS_BIN})"
+  else
+    echo "内核版本       : 未安装"
+  fi
+  if [[ -f "${ANYTLS_ENV}" ]]; then
+    load_env
+    echo "监听地址       : ${LISTEN_ADDR} (TCP)"
+  fi
+  if exists systemctl && [[ -f "${ANYTLS_SERVICE}" ]]; then
+    if systemctl is-active --quiet anytls-server.service; then
+      echo "服务状态       : 运行中"
+    else
+      echo "服务状态       : 已停止"
+    fi
+  else
+    echo "服务状态       : 未配置 systemd 单元"
+  fi
+}
+
+uninstall_anytls(){
+  require_root
+  echo -e "\n即将卸载 AnyTLS 并删除："
+  echo "  - ${ANYTLS_BIN}"
+  echo "  - ${ANYTLS_DIR}"
+  echo "  - ${ANYTLS_SERVICE}"
+  echo "（proxyctl、Hysteria2 与 SSR 会保留）"
+  read -r -p "确认卸载请输入 YES: " confirm
+  [[ "${confirm}" == "YES" ]] || { echo "已取消。"; return 0; }
+
+  if exists systemctl; then
+    systemctl disable --now anytls-server.service >/dev/null 2>&1 || true
+    rm -f "${ANYTLS_SERVICE}"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed anytls-server.service >/dev/null 2>&1 || true
+  fi
+  rm -rf "${ANYTLS_DIR}" "${ANYTLS_BIN}"
+  info "AnyTLS 已卸载干净。"
+}
+
+show_help(){
+  cat <<EOF
+anytls-manager.sh v${SCRIPT_VERSION} - 官方 AnyTLS (anytls/anytls-go) 一键管理脚本
+
+用法:
+  anytls              打开 AnyTLS 交互管理菜单
+  anytls install      一键安装并初始化官方 anytls-server
+  anytls update       更新 anytls-server 至官方最新版
+  anytls info         查看节点官方 URI / Mihomo / sing-box 配置
+  anytls edit         修改端口、密码、SNI 或 padding-scheme
+  anytls status       查看服务状态
+  anytls restart      重启 anytls-server 服务
+  anytls logs         查看最近 50 行服务日志
+  anytls uninstall    卸载 AnyTLS（保留 proxyctl / hy2 / ssr）
+  anytls --help       显示帮助
+
+非交互安装环境变量:
+  ANYTLS_NONINTERACTIVE=1 ANYTLS_PORT=8443 ANYTLS_PASSWORD=... ANYTLS_SNI=www.bing.com anytls install
+EOF
+}
+
+interactive_menu(){
+  while true; do
+    echo -e "\n${BOLD}${CYAN}=========================================${RESET}"
+    echo -e "${BOLD}${CYAN}   AnyTLS 官方内核管理菜单 v${SCRIPT_VERSION}${RESET}"
+    echo -e "${BOLD}${CYAN}=========================================${RESET}"
+    show_status
+    echo "-----------------------------------------"
+    echo " 1. 安装 / 重新初始化 AnyTLS（官方 anytls-go）"
+    echo " 2. 更新 AnyTLS 内核至官方最新版"
+    echo " 3. 查看节点链接与客户端配置（URI / Mihomo / sing-box）"
+    echo " 4. 修改端口 / 密码 / SNI / Padding 方案"
+    echo " 5. 启动 AnyTLS"
+    echo " 6. 停止 AnyTLS"
+    echo " 7. 重启 AnyTLS"
+    echo " 8. 查看运行日志"
+    echo " 9. 卸载 AnyTLS"
+    echo " 0. 返回 / 退出"
+    echo "-----------------------------------------"
+    read -r -p "请输入选项 [0-9]: " choice || exit 0
+    case "${choice}" in
+      1) install_anytls || true ;;
+      2) update_anytls || true ;;
+      3) show_client_info || true ;;
+      4) edit_config || true ;;
+      5) require_root && systemctl start anytls-server.service && info "已启动。" ;;
+      6) require_root && systemctl stop anytls-server.service && info "已停止。" ;;
+      7) require_root && systemctl restart anytls-server.service && info "已重启。" ;;
+      8) journalctl -u anytls-server.service -n 50 --no-pager || true ;;
+      9) uninstall_anytls || true ;;
+      0) exit 0 ;;
+      *) warn "无效选项，请输入 0-9。" ;;
+    esac
+    echo
+    read -r -p "按回车键继续..." _ || true
+  done
+}
+
+main(){
+  case "${1:-}" in
+    "") interactive_menu ;;
+    -h|--help|help) show_help ;;
+    install) install_anytls ;;
+    update) update_anytls ;;
+    info|config|uri) show_client_info ;;
+    edit) edit_config ;;
+    status) show_status ;;
+    start) require_root && systemctl start anytls-server.service && info "已启动。" ;;
+    stop) require_root && systemctl stop anytls-server.service && info "已停止。" ;;
+    restart) require_root && systemctl restart anytls-server.service && info "已重启。" ;;
+    logs) journalctl -u anytls-server.service -n 50 --no-pager ;;
+    uninstall) uninstall_anytls ;;
+    *) err "未知子命令: $1"; show_help; exit 1 ;;
+  esac
+}
+
+main "$@"

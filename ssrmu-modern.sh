@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Compatibility launcher for the classic Toyo ssrmu.sh menu on modern Linux.
+# Optimizations in v0.3.0:
+# - Uses isolated /usr/local/bin/ssrmu-python2 instead of overriding /usr/local/bin/python.
+# - Verifies TLS certificates by default (set SSR_INSECURE_DOWNLOAD=1 only if needed).
+# - Preserves Hysteria2 443/udp iptables rule after iptables-restore on dual-stack hosts.
+# - Reduces background patch watcher overhead and adds status/check subcommands.
+
+PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin
+export PATH
+
+VERSION="0.3.0"
+ORIGINAL_URL="${SSR_ORIGINAL_URL:-https://raw.githubusercontent.com/ToyoDAdoubiBackup/doubi/master/ssrmu.sh}"
+WORKDIR="${SSR_WORKDIR:-/root}"
+ORIGINAL_SCRIPT="${SSR_ORIGINAL_SCRIPT:-${WORKDIR}/ssrmu-origin.sh}"
+PATCHED_SCRIPT="${SSR_PATCHED_SCRIPT:-${WORKDIR}/ssrmu.sh}"
+PY2_PREFIX="${PY2_PREFIX:-/opt/python2.7}"
+PY2_BIN="${PY2_PREFIX}/bin/python2.7"
+SSR_PY2_LINK="/usr/local/bin/ssrmu-python2"
+INIT_FILE="/etc/init.d/ssrmu"
+SERVICE_RELOAD_STAMP="/run/ssrmu2-service-reloaded"
+INSECURE_DOWNLOAD="${SSR_INSECURE_DOWNLOAD:-0}"
+
+info(){ echo -e "\033[32m[INFO]\033[0m $*"; }
+warn(){ echo -e "\033[33m[WARN]\033[0m $*" >&2; }
+err(){ echo -e "\033[31m[ERROR]\033[0m $*" >&2; }
+fatal(){ err "$*"; exit 1; }
+exists(){ command -v "$1" >/dev/null 2>&1; }
+
+require_root(){ [[ ${EUID} -eq 0 ]] || fatal "请使用 root 权限运行。"; }
+
+load_os(){
+  OS_ID="unknown"; OS_LIKE=""
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    OS_ID="${ID:-unknown}"
+    OS_LIKE="${ID_LIKE:-}"
+  fi
+}
+
+is_debian_like(){ [[ "${OS_ID} ${OS_LIKE}" == *debian* || "${OS_ID} ${OS_LIKE}" == *ubuntu* ]]; }
+is_rhel_like(){ [[ "${OS_ID} ${OS_LIKE}" == *rhel* || "${OS_ID} ${OS_LIKE}" == *fedora* || "${OS_ID} ${OS_LIKE}" == *centos* || "${OS_ID} ${OS_LIKE}" == *rocky* || "${OS_ID} ${OS_LIKE}" == *alma* ]]; }
+
+download_file(){
+  local url="$1" dest="$2"
+  local tmp="${dest}.tmp.$$"
+  rm -f "${tmp}"
+  if exists curl; then
+    if [[ "${INSECURE_DOWNLOAD}" == "1" ]]; then
+      curl -fsSLk --retry 3 --connect-timeout 15 --max-time 120 "${url}" -o "${tmp}"
+    else
+      curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 "${url}" -o "${tmp}"
+    fi
+  elif exists wget; then
+    if [[ "${INSECURE_DOWNLOAD}" == "1" ]]; then
+      wget --no-check-certificate -q -T 30 -t 3 -O "${tmp}" "${url}"
+    else
+      wget -q -T 30 -t 3 -O "${tmp}" "${url}"
+    fi
+  else
+    fatal "缺少 curl 或 wget，无法下载文件。"
+  fi
+  [[ -s "${tmp}" ]] || { rm -f "${tmp}"; fatal "下载文件为空: ${url}"; }
+  mv -f "${tmp}" "${dest}"
+}
+
+cleanup_python_link_loops(){
+  local f target resolved
+  for f in "${SSR_PY2_LINK}" /usr/local/bin/python2 /usr/local/bin/python2.7; do
+    [[ -L "${f}" ]] || continue
+    target="$(readlink "${f}" 2>/dev/null || true)"
+    resolved="$(readlink -f "${f}" 2>/dev/null || true)"
+    if [[ -z "${resolved}" || "${resolved}" == "${f}" || "${target}" == "${f}" || "${target}" == python2 || "${target}" == python2.7 ]]; then
+      warn "移除失效的 Python2 软链: ${f} -> ${target:-?}"
+      rm -f "${f}"
+    fi
+  done
+}
+
+install_base_deps(){
+  if is_debian_like; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y --no-install-recommends wget curl ca-certificates unzip cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
+  elif is_rhel_like; then
+    local pm="yum"; exists dnf && pm="dnf"
+    ${pm} -y makecache || true
+    ${pm} -y install wget curl ca-certificates unzip cronie iptables iptables-services net-tools procps-ng sed grep gawk coreutils tar gzip xz vim-minimal || true
+  else
+    warn "未识别系统 ${OS_ID}，尝试使用 apt 兼容方式安装依赖"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y || true
+    apt-get install -y --no-install-recommends wget curl ca-certificates unzip cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
+  fi
+  exists wget || exists curl || fatal "需要 wget 或 curl"
+  exists unzip || fatal "需要 unzip"
+  mkdir -p /etc/network/if-pre-up.d /etc/iptables /etc/systemd/system /usr/local/bin "${WORKDIR}"
+}
+
+python_is_py2(){
+  local bin="$1" resolved
+  resolved="$(readlink -f "${bin}" 2>/dev/null || true)"
+  [[ -n "${resolved}" && -x "${resolved}" ]] || return 1
+  "${resolved}" - <<'PY' >/dev/null 2>&1
+import sys
+raise SystemExit(0 if sys.version_info[0] == 2 else 1)
+PY
+}
+
+find_python2(){
+  local c r resolved
+  cleanup_python_link_loops
+  for c in /usr/bin/python2.7 /usr/bin/python2 /bin/python2.7 /bin/python2 "${PY2_BIN}" "${SSR_PY2_LINK}" python2.7 python2; do
+    if [[ -x "${c}" ]]; then
+      r="${c}"
+    elif exists "${c}"; then
+      r="$(command -v "${c}")"
+    else
+      continue
+    fi
+    resolved="$(readlink -f "${r}" 2>/dev/null || true)"
+    [[ -n "${resolved}" ]] || continue
+    case "${resolved}" in
+      /usr/local/bin/python|/usr/local/bin/python2|/usr/local/bin/python2.7|"${SSR_PY2_LINK}") continue ;;
+    esac
+    python_is_py2 "${resolved}" && echo "${resolved}" && return 0
+  done
+  return 1
+}
+
+link_python2(){
+  local py2="$1" resolved
+  resolved="$(readlink -f "${py2}" 2>/dev/null || true)"
+  [[ -n "${resolved}" && -x "${resolved}" ]] || fatal "无效的 Python2 路径: ${py2}"
+  python_is_py2 "${resolved}" || fatal "目标不是 Python2: ${resolved}"
+
+  # Isolated link for SSR; never override /usr/local/bin/python (which may be Python 3).
+  ln -sfn "${resolved}" "${SSR_PY2_LINK}"
+  [[ -e /usr/local/bin/python2 ]] || ln -sfn "${resolved}" /usr/local/bin/python2
+  [[ -e /usr/local/bin/python2.7 ]] || ln -sfn "${resolved}" /usr/local/bin/python2.7
+  info "SSR 专用 Python2 运行时: $(${SSR_PY2_LINK} --version 2>&1) (${SSR_PY2_LINK} -> ${resolved})"
+}
+
+install_python2_archive(){
+  is_debian_like || return 1
+  info "尝试从 Debian bullseye 归档源安装 Python 2.7..."
+  local src="/etc/apt/sources.list.d/ssrmu2-python2-bullseye.list"
+  local pref="/etc/apt/preferences.d/ssrmu2-python2-bullseye"
+  cat >"${src}" <<'EOF'
+deb http://archive.debian.org/debian bullseye main
+EOF
+  cat >"${pref}" <<'EOF'
+Package: *
+Pin: release n=bullseye
+Pin-Priority: 100
+EOF
+  apt-get -o Acquire::Check-Valid-Until=false update || true
+  DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Check-Valid-Until=false install -y --no-install-recommends python2.7-minimal python2.7 || true
+  rm -f "${src}" "${pref}"
+  apt-get update || true
+  find_python2 >/dev/null 2>&1
+}
+
+build_python2(){
+  info "正在源码编译 Python 2.7.18 至 ${PY2_PREFIX}（可能需要几分钟）..."
+  if is_debian_like; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y --no-install-recommends build-essential wget curl ca-certificates tar gzip make gcc zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev libffi-dev xz-utils || true
+  else
+    local pm="yum"; exists dnf && pm="dnf"
+    ${pm} -y groupinstall "Development Tools" || true
+    ${pm} -y install gcc make wget curl tar gzip zlib-devel bzip2-devel readline-devel sqlite-devel libffi-devel xz-devel || true
+  fi
+  mkdir -p /usr/local/src
+  cd /usr/local/src
+  download_file "https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz" "/usr/local/src/Python-2.7.18.tgz"
+  rm -rf Python-2.7.18
+  tar -xzf Python-2.7.18.tgz
+  cd Python-2.7.18
+  ./configure --prefix="${PY2_PREFIX}" --enable-shared
+  make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+  make altinstall
+  echo "${PY2_PREFIX}/lib" >/etc/ld.so.conf.d/python2.7-local.conf
+  ldconfig || true
+}
+
+ensure_python2(){
+  local py2
+  cleanup_python_link_loops
+  if py2="$(find_python2 2>/dev/null)"; then link_python2 "${py2}"; return 0; fi
+
+  if is_debian_like; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y --no-install-recommends python2.7 python2 || true
+  elif is_rhel_like; then
+    local pm="yum"; exists dnf && pm="dnf"
+    ${pm} -y install python2 python2-libs || ${pm} -y install python27 || true
+  fi
+
+  if py2="$(find_python2 2>/dev/null)"; then link_python2 "${py2}"; return 0; fi
+  if install_python2_archive && py2="$(find_python2 2>/dev/null)"; then link_python2 "${py2}"; return 0; fi
+  build_python2
+  py2="$(find_python2 2>/dev/null)" || fatal "无法准备 Python 2.7 运行时"
+  link_python2 "${py2}"
+}
+
+ensure_cron(){
+  if exists systemctl; then
+    systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
+  fi
+  service cron restart >/dev/null 2>&1 || service crond restart >/dev/null 2>&1 || true
+}
+
+install_iptables_restore_unit(){
+  exists systemctl || return 0
+  # After restoring SSR iptables rules, preserve Hysteria2 443/udp allow rule if Hysteria2 is installed.
+  cat >/etc/systemd/system/ssr-iptables-restore.service <<'EOF'
+[Unit]
+Description=Restore iptables rules for ShadowsocksR (Hysteria2 coexistence-safe)
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'test -s /etc/iptables.up.rules && command -v iptables-restore >/dev/null 2>&1 && iptables-restore < /etc/iptables.up.rules || true; test -s /etc/ip6tables.up.rules && command -v ip6tables-restore >/dev/null 2>&1 && ip6tables-restore < /etc/ip6tables.up.rules || true; if command -v iptables >/dev/null 2>&1; then if [ -f /etc/hysteria/config.yaml ]; then iptables -C INPUT -p udp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 443 -j ACCEPT || true; fi; if [ -f /etc/anytls/config.env ]; then ap=$(grep -E "^LISTEN_PORT=" /etc/anytls/config.env | head -n 1 | cut -d= -f2 | tr -d "\"\r"); case "$ap" in ""|*[!0-9]*) ;; *) iptables -C INPUT -p tcp --dport "$ap" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$ap" -j ACCEPT || true ;; esac; fi; fi'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable ssr-iptables-restore.service >/dev/null 2>&1 || true
+}
+
+download_original(){
+  if [[ -s "${ORIGINAL_SCRIPT}" ]]; then
+    info "使用已缓存的原版脚本: ${ORIGINAL_SCRIPT}"
+  else
+    info "正在下载原版 ssrmu.sh..."
+    download_file "${ORIGINAL_URL}" "${ORIGINAL_SCRIPT}"
+  fi
+}
+
+patch_original(){
+  cp -f "${ORIGINAL_SCRIPT}" "${PATCHED_SCRIPT}"
+  chmod +x "${PATCHED_SCRIPT}"
+  sed -i 's#^PATH=.*#PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin#' "${PATCHED_SCRIPT}"
+  sed -i \
+    -e 's#apt-get install -y python#apt-get install -y python2.7 || true#g' \
+    -e 's#yum install -y python#yum install -y python2 || yum install -y python27 || true#g' \
+    -e 's#apt-get install -y vim unzip cron net-tools#apt-get install -y vim-tiny unzip cron net-tools iptables ca-certificates curl#g' \
+    -e 's#apt-get install -y vim unzip cron#apt-get install -y vim-tiny unzip cron net-tools iptables ca-certificates curl#g' \
+    -e 's#yum install -y vim unzip crond net-tools#yum install -y vim-minimal unzip cronie net-tools iptables-services ca-certificates curl#g' \
+    -e 's#yum install -y vim unzip crond#yum install -y vim-minimal unzip cronie net-tools iptables-services ca-certificates curl#g' \
+    -e "s#python_ver=\"python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
+    -e "s#python_ver=python#python_ver=${SSR_PY2_LINK}#g" \
+    -e "s#python_ver=\"/usr/local/bin/python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
+    -e "s#python_ver=/usr/local/bin/python#python_ver=${SSR_PY2_LINK}#g" \
+    "${PATCHED_SCRIPT}"
+}
+
+patch_service(){
+  [[ -f "${INIT_FILE}" ]] || return 0
+  local changed=0
+  if grep -Eq 'python_ver=("python"|python|"/usr/local/bin/python"|/usr/local/bin/python)([[:space:]]|$)' "${INIT_FILE}"; then
+    sed -i \
+      -e "s#python_ver=\"python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
+      -e "s#python_ver=python#python_ver=${SSR_PY2_LINK}#g" \
+      -e "s#python_ver=\"/usr/local/bin/python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
+      -e "s#python_ver=/usr/local/bin/python#python_ver=${SSR_PY2_LINK}#g" \
+      "${INIT_FILE}" || true
+    changed=1
+  fi
+  chmod +x "${INIT_FILE}" || true
+  if exists systemctl && { [[ "${changed}" -eq 1 ]] || [[ ! -e "${SERVICE_RELOAD_STAMP}" ]]; }; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    mkdir -p "$(dirname "${SERVICE_RELOAD_STAMP}")" 2>/dev/null || true
+    touch "${SERVICE_RELOAD_STAMP}" 2>/dev/null || true
+  fi
+}
+
+service_patch_watch(){
+  while true; do
+    patch_service
+    sleep 3
+  done
+}
+
+show_status(){
+  echo "=== ShadowsocksR (ssrmu) 状态 ==="
+  if [[ -x "${SSR_PY2_LINK}" ]] && python_is_py2 "${SSR_PY2_LINK}"; then
+    echo "Python2 运行时 : $("${SSR_PY2_LINK}" --version 2>&1) (${SSR_PY2_LINK})"
+  elif py2="$(find_python2 2>/dev/null)"; then
+    echo "Python2 运行时 : $("${py2}" --version 2>&1) (${py2}，尚未建立专用软链)"
+  else
+    echo "Python2 运行时 : 未安装"
+  fi
+  if [[ -f "${INIT_FILE}" ]]; then
+    if pgrep -f 'shadowsocks/server\.py|mudb\.json' >/dev/null 2>&1; then
+      echo "SSR 服务状态   : 运行中"
+    else
+      echo "SSR 服务状态   : 已安装（未运行）"
+    fi
+  else
+    echo "SSR 服务状态   : 未安装"
+  fi
+  if [[ -f /usr/local/shadowsocksr/mudb.json ]]; then
+    echo "用户数据文件   : /usr/local/shadowsocksr/mudb.json"
+  fi
+}
+
+show_help(){
+  cat <<EOF
+ssrmu-modern.sh v${VERSION} - ShadowsocksR (Toyo ssrmu.sh) 现代 Linux 兼容启动器
+
+用法:
+  ssr                 准备兼容环境并启动经典 ssrmu 交互菜单
+  ssr status          查看 SSR 与 Python2 运行状态
+  ssr check           仅检查/准备兼容环境，不打开交互菜单
+  ssr --help          显示帮助信息
+
+环境变量:
+  SSR_ORIGINAL_URL       自定义原版 ssrmu.sh 下载地址
+  SSR_INSECURE_DOWNLOAD  设为 1 时允许跳过 TLS 证书校验（默认 0）
+  PY2_PREFIX             Python 2.7 源码编译安装路径（默认 /opt/python2.7）
+EOF
+}
+
+main(){
+  case "${1:-}" in
+    -h|--help|help)
+      show_help
+      exit 0
+      ;;
+    status)
+      show_status
+      exit 0
+      ;;
+    check)
+      require_root
+      load_os
+      info "ssrmu-modern v${VERSION} 环境检查模式 (OS: ${OS_ID})"
+      install_base_deps
+      ensure_python2
+      ensure_cron
+      install_iptables_restore_unit
+      patch_service
+      show_status
+      exit 0
+      ;;
+  esac
+
+  require_root
+  load_os
+  info "ssrmu-modern 兼容启动器 v${VERSION} (OS: ${OS_ID} ${OS_LIKE})"
+  install_base_deps
+  ensure_python2
+  ensure_cron
+  install_iptables_restore_unit
+  download_original
+  patch_original
+
+  service_patch_watch &
+  watcher_pid=$!
+  trap 'kill "${watcher_pid}" >/dev/null 2>&1 || true' EXIT
+
+  set +e
+  bash "${PATCHED_SCRIPT}" "$@"
+  rc=$?
+  set -e
+
+  patch_service
+  kill "${watcher_pid}" >/dev/null 2>&1 || true
+  trap - EXIT
+  exit "${rc}"
+}
+
+main "$@"
