@@ -83,19 +83,25 @@ cleanup_python_link_loops(){
 }
 
 install_base_deps(){
-  if is_debian_like; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
-    apt-get install -y --no-install-recommends wget curl ca-certificates unzip jq cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
-  elif is_rhel_like; then
-    local pm="yum"; exists dnf && pm="dnf"
-    ${pm} -y makecache || true
-    ${pm} -y install wget curl ca-certificates unzip jq cronie iptables iptables-services net-tools procps-ng sed grep gawk coreutils tar gzip xz vim-minimal || true
-  else
-    warn "未识别系统 ${OS_ID}，尝试使用 apt 兼容方式安装依赖"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y || true
-    apt-get install -y --no-install-recommends wget curl ca-certificates unzip jq cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
+  local missing=() cmd
+  for cmd in wget curl unzip jq iptables netstat pgrep tar; do
+    exists "${cmd}" || missing+=("${cmd}")
+  done
+  if [[ "${SSR_FORCE_DEPS:-0}" == "1" || ${#missing[@]} -gt 0 ]]; then
+    if is_debian_like; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -y
+      apt-get install -y --no-install-recommends wget curl ca-certificates unzip jq cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
+    elif is_rhel_like; then
+      local pm="yum"; exists dnf && pm="dnf"
+      ${pm} -y makecache || true
+      ${pm} -y install wget curl ca-certificates unzip jq cronie iptables iptables-services net-tools procps-ng sed grep gawk coreutils tar gzip xz vim-minimal || true
+    else
+      warn "未识别系统 ${OS_ID}，尝试使用 apt 兼容方式安装依赖"
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -y || true
+      apt-get install -y --no-install-recommends wget curl ca-certificates unzip jq cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
+    fi
   fi
   exists wget || exists curl || fatal "需要 wget 或 curl"
   exists unzip || fatal "需要 unzip"
