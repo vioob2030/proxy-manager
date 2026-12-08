@@ -262,6 +262,18 @@ download_original(){
   fi
 }
 
+patch_ssr_scripts(){
+  local f
+  for f in /usr/local/shadowsocksr/initmudbjson.sh /usr/local/shadowsocksr/logrun.sh /usr/local/shadowsocksr/run.sh /usr/local/shadowsocksr/stop.sh; do
+    [[ -f "${f}" ]] || continue
+    if grep -Eq '(^|[[:space:]`])python[[:space:]]+' "${f}"; then
+      sed -i -E \
+        -e "s#([[:space:]\`]|^)python[[:space:]]+(mujson_mgr\\.py|server\\.py|-c)#\\1${SSR_PY2_LINK} \\2#g" \
+        "${f}" || true
+    fi
+  done
+}
+
 patch_original(){
   cp -f "${ORIGINAL_SCRIPT}" "${PATCHED_SCRIPT}"
   chmod +x "${PATCHED_SCRIPT}"
@@ -273,13 +285,15 @@ patch_original(){
     -e 's#apt-get install -y vim unzip cron#apt-get install -y vim-tiny unzip cron net-tools iptables jq ca-certificates curl#g' \
     -e 's#yum install -y vim unzip crond net-tools#yum install -y vim-minimal unzip cronie net-tools iptables-services jq ca-certificates curl#g' \
     -e 's#yum install -y vim unzip crond#yum install -y vim-minimal unzip cronie net-tools iptables-services jq ca-certificates curl#g' \
-    -e "s#^([[:space:]]*)python_ver=(\"python\"|python|\"/usr/local/bin/python\"|/usr/local/bin/python)([[:space:]]*)\$#\1python_ver=\"${SSR_PY2_LINK}\"\3#g" \
+    -e "s#^([[:space:]]*)python_ver=(\"python\"|python|\"/usr/local/bin/python\"|/usr/local/bin/python)([[:space:]]*)\$#\\1python_ver=\"${SSR_PY2_LINK}\"\\3#g" \
+    -e "s#([[:space:](\`]|^)python[[:space:]]+(mujson_mgr\\.py|-h|-c)#\\1${SSR_PY2_LINK} \\2#g" \
     -e 's#mv "jq-linux32" "jq"#if command -v jq >/dev/null 2>\&1 \&\& [ "$(uname -m)" != "i386" ] \&\& [ "$(uname -m)" != "i686" ]; then ln -sfn "$(command -v jq)" "jq"; else mv "jq-linux32" "jq"; fi#g' \
     "${PATCHED_SCRIPT}"
 }
 
 patch_service(){
   ensure_ssr_jq
+  patch_ssr_scripts
   [[ -f "${INIT_FILE}" ]] || return 0
   local changed=0
   if grep -Eq '^[[:space:]]*python_ver=("python"|python|"/usr/local/bin/python"|/usr/local/bin/python)[[:space:]]*$' "${INIT_FILE}"; then
@@ -313,7 +327,7 @@ show_status(){
     echo "Python2 运行时 : 未安装"
   fi
   if [[ -f "${INIT_FILE}" ]]; then
-    if pgrep -f 'shadowsocks/server\.py|mudb\.json' >/dev/null 2>&1; then
+    if pgrep -f '/usr/local/shadowsocksr/server\.py|shadowsocksr?/server\.py|mudb\.json' >/dev/null 2>&1; then
       echo "SSR 服务状态   : 运行中"
     else
       echo "SSR 服务状态   : 已安装（未运行）"
@@ -409,19 +423,24 @@ main(){
   install_iptables_restore_unit
   download_original
   patch_original
-  ensure_ssr_jq
+  patch_service
+
+  local py2_shim_dir
+  py2_shim_dir="$(mktemp -d)"
+  ln -sfn "${SSR_PY2_LINK}" "${py2_shim_dir}/python"
 
   service_patch_watch &
   watcher_pid=$!
-  trap 'kill "${watcher_pid}" >/dev/null 2>&1 || true' EXIT
+  trap 'kill "${watcher_pid}" >/dev/null 2>&1 || true; rm -rf "${py2_shim_dir}"' EXIT
 
   set +e
-  bash "${PATCHED_SCRIPT}" "$@"
+  PATH="${py2_shim_dir}:${PATH}" bash "${PATCHED_SCRIPT}" "$@"
   rc=$?
   set -e
 
   patch_service
   kill "${watcher_pid}" >/dev/null 2>&1 || true
+  rm -rf "${py2_shim_dir}"
   trap - EXIT
   exit "${rc}"
 }

@@ -61,7 +61,7 @@ ssr_status_brief(){
     echo -e "${YELLOW}未安装${RESET}"
     return
   fi
-  if pgrep -f 'shadowsocks/server\.py|mudb\.json' >/dev/null 2>&1; then
+  if pgrep -f '/usr/local/shadowsocksr/server\.py|shadowsocksr?/server\.py|mudb\.json' >/dev/null 2>&1; then
     echo -e "${GREEN}运行中${RESET}"
   else
     echo -e "${RED}已安装 / 未运行${RESET}"

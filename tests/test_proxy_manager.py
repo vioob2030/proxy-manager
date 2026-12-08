@@ -304,6 +304,9 @@ class ShellScriptsTests(unittest.TestCase):
                     "PATH=/bin\n"
                     "#python_ver=python\n"
                     'python_ver="python"\n'
+                    'python_ver=`python -h`\n'
+                    'match_add=$(python mujson_mgr.py -a -u "alice" -p 12345)\n'
+                    "grep 'python'\n"
                     'mv "jq-linux32" "jq"\n'
                 )
             script = os.path.join(REPO_ROOT, "ssrmu-modern.sh")
@@ -318,6 +321,9 @@ class ShellScriptsTests(unittest.TestCase):
                 content = f.read()
             self.assertIn("#python_ver=python\n", content)
             self.assertIn('python_ver="/usr/local/bin/ssrmu-python2"', content)
+            self.assertIn("`/usr/local/bin/ssrmu-python2 -h`", content)
+            self.assertIn("$(/usr/local/bin/ssrmu-python2 mujson_mgr.py -a", content)
+            self.assertIn("grep 'python'\n", content)
             self.assertIn('command -v jq', content)
             subprocess.run(["bash", "-n", patched], check=True)
 
