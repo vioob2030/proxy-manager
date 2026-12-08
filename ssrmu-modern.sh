@@ -295,6 +295,43 @@ patch_original(){
     -e "s#([[:space:](\`]|^)python[[:space:]]+(mujson_mgr\\.py|-h|-c)#\\1${SSR_PY2_LINK} \\2#g" \
     -e 's#mv "jq-linux32" "jq"#if command -v jq >/dev/null 2>\&1 \&\& [ "$(uname -m)" != "i386" ] \&\& [ "$(uname -m)" != "i686" ]; then ln -sfn "$(command -v jq)" "jq"; else mv "jq-linux32" "jq"; fi#g' \
     "${PATCHED_SCRIPT}"
+
+  if exists python3; then
+    python3 - "${PATCHED_SCRIPT}" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+
+# 1. Add "0. 返回 / 退出" to SSR main menu and handle "0)"
+old_menu_tail = ' ${Green_font_prefix}15.${Font_color_suffix} 升级脚本\n "'
+new_menu_tail = ' ${Green_font_prefix}15.${Font_color_suffix} 升级脚本\n————————————\n ${Green_font_prefix} 0.${Font_color_suffix} 返回 / 退出\n "'
+if new_menu_tail not in text and old_menu_tail in text:
+    text = text.replace(old_menu_tail, new_menu_tail, 1)
+
+text = text.replace('请输入数字 [1-15]：', '请输入数字 [0-15]：')
+text = text.replace('请输入正确的数字 [1-15]', '请输入正确的数字 [0-15]')
+
+old_case = 'case "$num" in\n\t1)'
+new_case = 'case "$num" in\n\t0)\n\techo "已退出。"\n\texit 0\n\t;;\n\t1)'
+if '\t0)\n' not in text and old_case in text:
+    text = text.replace(old_case, new_case, 1)
+
+# 2. Allow 0 to cancel/return cleanly in Modify_Config and Other_functions
+text = text.replace(
+    '[[ -z "${ssr_modify}" ]] && echo "已取消..." && exit 1',
+    '[[ -z "${ssr_modify}" || "${ssr_modify}" == "0" ]] && echo "已返回。" && exit 0',
+)
+text = text.replace(
+    '[[ -z "${other_num}" ]] && echo "已取消..." && exit 1',
+    '[[ -z "${other_num}" || "${other_num}" == "0" ]] && echo "已返回。" && exit 0',
+)
+
+with open(path, "w", encoding="utf-8", newline="\n") as f:
+    f.write(text)
+PY
+  fi
 }
 
 patch_service(){

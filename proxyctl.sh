@@ -6,6 +6,9 @@ HY2_BIN="/usr/local/bin/hy2"
 ANYTLS_BIN_CMD="/usr/local/bin/anytls"
 SSR_BIN="/usr/local/bin/ssr"
 PROXYCTL_VERSION="1.6.0"
+TUNING_SYSCTL_FILE="/etc/sysctl.d/99-proxy-manager-tuning.conf"
+HY2_BBR_SYSCTL_FILE="/etc/sysctl.d/99-hy2-bbr.conf"
+LIMITS_CONF_FILE="/etc/security/limits.d/99-proxy-manager.conf"
 
 GREEN='\033[32m'
 YELLOW='\033[33m'
@@ -243,6 +246,150 @@ pause_prompt(){
   read -r -p "按回车键返回总菜单..." _ || true
 }
 
+bbr_status_brief(){
+  local cc qdisc
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知')"
+  qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '未知')"
+  if [[ "${cc}" == "bbr" && "${qdisc}" == "fq" ]]; then
+    echo -e "${GREEN}${cc} / ${qdisc}${RESET}"
+  else
+    echo -e "${YELLOW}${cc} / ${qdisc}${RESET}"
+  fi
+}
+
+render_tuning_sysctl(){
+  local mode="${1:-full}"
+  cat <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+  if [[ "${mode}" == "full" ]]; then
+    cat <<'EOF'
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.udp_rmem_min = 8192
+net.ipv4.udp_wmem_min = 8192
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.somaxconn = 8192
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+EOF
+  fi
+}
+
+show_network_tuning_params(){
+  echo -e "\n${BOLD}${CYAN}=== 当前网络内核参数 ===${RESET}"
+  echo "  内核版本     : $(uname -r)"
+  echo "  拥塞控制     : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知') (可选: $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo '未知'))"
+  echo "  默认队列     : $(sysctl -n net.core.default_qdisc 2>/dev/null || echo '未知')"
+  echo "  rmem_max     : $(sysctl -n net.core.rmem_max 2>/dev/null || echo '未知')"
+  echo "  wmem_max     : $(sysctl -n net.core.wmem_max 2>/dev/null || echo '未知')"
+  echo "  tcp_rmem     : $(sysctl -n net.ipv4.tcp_rmem 2>/dev/null || echo '未知')"
+  echo "  tcp_wmem     : $(sysctl -n net.ipv4.tcp_wmem 2>/dev/null || echo '未知')"
+  echo "  somaxconn    : $(sysctl -n net.core.somaxconn 2>/dev/null || echo '未知')"
+  echo "  tcp_fastopen : $(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo '未知')"
+  echo "  调优配置文件 : $([[ -f "${TUNING_SYSCTL_FILE}" ]] && echo "${TUNING_SYSCTL_FILE} (已存在)" || echo "未创建")"
+}
+
+apply_bbr_and_tuning(){
+  local mode="${1:-full}"
+  if [[ ${EUID} -ne 0 ]]; then
+    err "请使用 root 权限执行 BBR 与网络调优。"
+    return 1
+  fi
+
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  local avail
+  avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
+  if [[ "${avail}" != *bbr* ]]; then
+    err "当前内核 ($(uname -r)) 暂未提供 tcp_bbr 模块 (可用算法: ${avail:-未知})。"
+    warn "现代 Debian 10+ / Ubuntu 18.04+ 官方内核原生内置 BBR；若当前为老旧内核或容器环境，请升级官方内核并重启后再启用。"
+    return 1
+  fi
+
+  mkdir -p "$(dirname "${TUNING_SYSCTL_FILE}")" "$(dirname "${LIMITS_CONF_FILE}")"
+  render_tuning_sysctl "${mode}" > "${TUNING_SYSCTL_FILE}"
+  chmod 0644 "${TUNING_SYSCTL_FILE}"
+
+  if [[ "${mode}" == "full" ]]; then
+    cat > "${LIMITS_CONF_FILE}" <<'EOF'
+* soft nofile 65535
+* hard nofile 65535
+root soft nofile 65535
+root hard nofile 65535
+EOF
+    chmod 0644 "${LIMITS_CONF_FILE}"
+  fi
+
+  local line key val
+  while IFS= read -r line; do
+    [[ -n "${line}" && "${line}" != \#* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key// /}"
+    val="${val# }"
+    if ! sysctl -w "${key}=${val}" >/dev/null 2>&1; then
+      warn "跳过当前内核/虚拟化环境不支持的参数: ${key}"
+    fi
+  done < "${TUNING_SYSCTL_FILE}"
+  sysctl --system >/dev/null 2>&1 || true
+
+  local cc qdisc
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知')"
+  qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '未知')"
+  if [[ "${cc}" == "bbr" && "${qdisc}" == "fq" ]]; then
+    if [[ "${mode}" == "full" ]]; then
+      info "已启用 BBR/fq 并完成代理网络调优（${TUNING_SYSCTL_FILE}）。"
+    else
+      info "已启用 BBR/fq 拥塞控制（${TUNING_SYSCTL_FILE}）。"
+    fi
+    show_network_tuning_params
+  else
+    warn "配置已写入，但当前运行时值为 ${cc} / ${qdisc}，请检查内核或容器限制。"
+  fi
+}
+
+reset_network_tuning(){
+  if [[ ${EUID} -ne 0 ]]; then
+    err "请使用 root 权限执行还原操作。"
+    return 1
+  fi
+  rm -f "${TUNING_SYSCTL_FILE}" "${HY2_BBR_SYSCTL_FILE}" "${LIMITS_CONF_FILE}"
+  sysctl --system >/dev/null 2>&1 || true
+  info "已移除 proxy-manager 网络调优配置并重载系统 sysctl（部分运行时参数将在重启后完全恢复默认）。"
+}
+
+bbr_tuning_menu(){
+  while true; do
+    echo -e "\n${BOLD}${CYAN}=== BBR 与网络调优 ===${RESET}"
+    echo -e "  当前拥塞控制 : $(bbr_status_brief)"
+    echo -e "  调优配置     : $([[ -f "${TUNING_SYSCTL_FILE}" ]] && echo -e "${GREEN}已应用${RESET}" || echo -e "${YELLOW}未配置${RESET}")"
+    echo "-------------------------------------------"
+    echo " 1. 一键开启 BBR + 代理网络调优（推荐：QUIC/UDP + TCP 优化）"
+    echo " 2. 仅开启 BBR + fq 拥塞控制"
+    echo " 3. 查看当前网络内核参数"
+    echo " 4. 还原默认（移除调优配置）"
+    echo " 0. 返回"
+    echo "-------------------------------------------"
+    read -r -p "请选择 [0-4]: " ans || return 0
+    case "${ans}" in
+      1) apply_bbr_and_tuning "full" || true; pause_prompt ;;
+      2) apply_bbr_and_tuning "bbr_only" || true; pause_prompt ;;
+      3) show_network_tuning_params; pause_prompt ;;
+      4) reset_network_tuning || true; pause_prompt ;;
+      0) return 0 ;;
+      *) warn "无效选项，请输入 0-4。" ;;
+    esac
+  done
+}
+
 interactive_menu(){
   while true; do
     echo -e "\n${BOLD}${CYAN}===========================================${RESET}"
@@ -251,6 +398,7 @@ interactive_menu(){
     echo -e " Hysteria2 : $(hy2_status_brief)"
     echo -e " AnyTLS    : $(anytls_status_brief)"
     echo -e " SSR       : $(ssr_status_brief)"
+    echo -e " 拥塞控制  : $(bbr_status_brief)"
     echo "-------------------------------------------"
     echo " 1. Hysteria2 管理（进入 hy2 主菜单）"
     echo " 2. AnyTLS 管理（官方 anytls-go 一键脚本）"
@@ -260,9 +408,10 @@ interactive_menu(){
     echo " 5. 多协议共存健康检查"
     echo " 6. 更新统一管理脚本"
     echo " 7. 卸载管理"
+    echo " 8. 一键开启 BBR 与网络调优"
     echo " 0. 退出"
     echo "-------------------------------------------"
-    read -r -p "请输入选项 [0-7]: " choice || exit 0
+    read -r -p "请输入选项 [0-8]: " choice || exit 0
     case "${choice}" in
       1) "${HY2_BIN}" || true ;;
       2) "${ANYTLS_BIN_CMD}" || true ;;
@@ -271,8 +420,9 @@ interactive_menu(){
       5) coexistence_doctor; pause_prompt ;;
       6) "${HY2_BIN}" update-manager || true; pause_prompt ;;
       7) uninstall_menu; pause_prompt ;;
+      8) bbr_tuning_menu || true ;;
       0) exit 0 ;;
-      *) warn "无效选项，请输入 0-7。" ;;
+      *) warn "无效选项，请输入 0-8。" ;;
     esac
   done
 }
@@ -288,6 +438,8 @@ proxyctl v${PROXYCTL_VERSION} - Hysteria2 + AnyTLS + ShadowsocksR 统一管理�
   proxyctl ssr [args...]     透传调用 SSR 启动器命令（等同 ssr）
   proxyctl status            查看三协议与 BBR 状态总览
   proxyctl doctor            运行多协议共存健康检查
+  proxyctl tune              一键开启 BBR 并应用代理网络调优
+  proxyctl bbr               打开 BBR 与网络调优菜单
   proxyctl update            更新统一管理脚本并自动校验回滚
   proxyctl --help            显示帮助信息
 EOF
@@ -302,6 +454,8 @@ main(){
     ssr) shift; exec "${SSR_BIN}" "$@" ;;
     status) show_overview ;;
     doctor) coexistence_doctor ;;
+    tune) apply_bbr_and_tuning "full" ;;
+    bbr) bbr_tuning_menu ;;
     update|update-manager) exec "${HY2_BIN}" update-manager ;;
     *) err "未知子命令: $1"; show_help; exit 1 ;;
   esac

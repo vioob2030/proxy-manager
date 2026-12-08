@@ -294,6 +294,30 @@ class ShellScriptsTests(unittest.TestCase):
             self.assertEqual(sb["server"], "2001:db8::2")
             self.assertNotIn("server_name", sb["tls"])
 
+    def test_proxyctl_bbr_tuning_render_and_help(self):
+        script = os.path.join(REPO_ROOT, "proxyctl.sh")
+        res = subprocess.run(
+            ["bash", script, "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        self.assertIn("proxyctl tune", res.stdout)
+        self.assertIn("proxyctl bbr", res.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/proxyctl_lib.sh" && '
+                f'source "{tmpdir}/proxyctl_lib.sh" && '
+                f'render_tuning_sysctl full'
+            )
+            res_full = subprocess.run(["bash", "-c", cmd], stdout=subprocess.PIPE, text=True, check=True)
+            self.assertIn("net.core.default_qdisc = fq", res_full.stdout)
+            self.assertIn("net.ipv4.tcp_congestion_control = bbr", res_full.stdout)
+            self.assertIn("net.core.rmem_max = 16777216", res_full.stdout)
+            self.assertIn("net.ipv4.tcp_fastopen = 3", res_full.stdout)
+
     def test_ssrmu_patch_original_preserves_comments_and_fixes_jq(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             orig = os.path.join(tmpdir, "ssrmu-origin.sh")
@@ -308,6 +332,17 @@ class ShellScriptsTests(unittest.TestCase):
                     'match_add=$(python mujson_mgr.py -a -u "alice" -p 12345)\n'
                     "grep 'python'\n"
                     'mv "jq-linux32" "jq"\n'
+                    ' ${Green_font_prefix}15.${Font_color_suffix} 升级脚本\n'
+                    ' "\n'
+                    '\techo && read -e -p "请输入数字 [1-15]：" num\n'
+                    'case "$num" in\n'
+                    '\t1)\n'
+                    '\techo "one"\n'
+                    '\t;;\n'
+                    '\t*)\n'
+                    '\techo -e "${Error} 请输入正确的数字 [1-15]"\n'
+                    '\t;;\n'
+                    'esac\n'
                 )
             script = os.path.join(REPO_ROOT, "ssrmu-modern.sh")
             # Source functions cleanly by stripping final main "$@"
@@ -325,7 +360,20 @@ class ShellScriptsTests(unittest.TestCase):
             self.assertIn("$(/usr/local/bin/ssrmu-python2 mujson_mgr.py -a", content)
             self.assertIn("grep 'python'\n", content)
             self.assertIn('command -v jq', content)
+            self.assertIn("0.${Font_color_suffix} 返回 / 退出", content)
+            self.assertIn("请输入数字 [0-15]：", content)
+            self.assertIn("请输入正确的数字 [0-15]", content)
             subprocess.run(["bash", "-n", patched], check=True)
+            # Verify entering 0 exits cleanly with code 0
+            run_zero = subprocess.run(
+                ["bash", patched],
+                input="0\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            self.assertIn("已退出", run_zero.stdout)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/你的用户名/你的仓库
 | `proxyctl` | 打开 Hysteria2 + AnyTLS + SSR 统一交互主菜单 |
 | `proxyctl status` | 查看三协议运行状态与 BBR 拥塞控制总览 |
 | `proxyctl doctor` | 运行多协议共存健康检查（端口冲突、Python 隔离、防火墙与 `hy2 doctor`） |
+| `proxyctl tune` | 一键开启 BBR 并应用 QUIC/UDP + TCP 代理网络调优 |
+| `proxyctl bbr` | 打开 BBR 与网络调优子菜单（支持开启、查看参数、还原） |
 | `proxyctl update` | 拉取最新脚本，自动做语法校验与只读自检，失败自动回滚 |
 | `hy2` | 进入 Hysteria2 多用户管理主菜单（支持 `hy2 doctor` / `hy2 online` 等全部子命令） |
 | `anytls` | 进入官方 AnyTLS 管理菜单（支持 `anytls install` / `info` / `edit` / `update` / `logs`） |
