@@ -332,6 +332,7 @@ class ShellScriptsTests(unittest.TestCase):
                     'match_add=$(python mujson_mgr.py -a -u "alice" -p 12345)\n'
                     "grep 'python'\n"
                     'mv "jq-linux32" "jq"\n'
+                    '\techo -e "\n'
                     ' ${Green_font_prefix}15.${Font_color_suffix} 升级脚本\n'
                     ' "\n'
                     '\techo && read -e -p "请输入数字 [1-15]：" num\n'
