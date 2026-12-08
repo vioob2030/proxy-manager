@@ -22,8 +22,10 @@ import urllib.parse
 import urllib.request
 
 APP_DIR = "/opt/proxy-manager"
+SOURCE_ENV_PATH = "/etc/proxy-manager/source.env"
 ETC_DIR = "/etc/hy2-manager"
 BACKUP_DIR = os.path.join(ETC_DIR, "backups")
+PENDING_TRAFFIC_SPOOL = os.path.join(ETC_DIR, "pending_traffic.json")
 HYSTERIA_DIR = "/etc/hysteria"
 DB_PATH = os.path.join(ETC_DIR, "users.db")
 CONFIG_PATH = os.path.join(HYSTERIA_DIR, "config.yaml")
@@ -35,17 +37,14 @@ AUTH_HOST = "127.0.0.1"
 AUTH_PORT = 28787
 STATS_HOST = "127.0.0.1"
 STATS_PORT = 28788
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 DB_SCHEMA_VERSION = 1
-REPO_URL = os.environ.get("PROXY_MANAGER_REPO") or os.environ.get("HY2_MANAGER_REPO") or "https://github.com/vioob2030/proxy-manager.git"
-REPO_BRANCH = os.environ.get("PROXY_MANAGER_BRANCH") or os.environ.get("HY2_MANAGER_BRANCH") or "main"
+DEFAULT_REPO_URL = "https://github.com/vioob2030/proxy-manager.git"
+DEFAULT_REPO_BRANCH = "main"
 INSTALL_URL = "https://raw.githubusercontent.com/vioob2030/proxy-manager/main/install.sh"
 MAX_AUTH_BODY = 8192
 DB_TIMEOUT = 10
 DB_WRITE_LOCK = threading.Lock()
-DEVICE_AUTH_WINDOW_SECONDS = 60
-AUTH_DEVICE_LOCK = threading.Lock()
-AUTH_DEVICE_CACHE = {}
 TC_TABLE = "hy2_manager"
 TC_DEFAULT_CLASS = "999"
 TC_MARK_BASE = 0x1200
@@ -80,6 +79,31 @@ REASON_LABELS = {
     "device limit": "设备数超限",
     "download bandwidth policy": "下载速率超出策略",
 }
+
+
+def load_source_config():
+    """Resolve upstream git repository URL and branch from env, persisted config, or defaults."""
+    repo = os.environ.get("PROXY_MANAGER_REPO") or os.environ.get("HY2_MANAGER_REPO") or ""
+    branch = os.environ.get("PROXY_MANAGER_BRANCH") or os.environ.get("HY2_MANAGER_BRANCH") or ""
+    if (not repo or not branch) and os.path.isfile(SOURCE_ENV_PATH):
+        try:
+            with open(SOURCE_ENV_PATH, "r", encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    v = v.strip().strip('"').strip("'")
+                    if k == "PROXY_MANAGER_REPO" and not repo and v:
+                        repo = v
+                    elif k == "PROXY_MANAGER_BRANCH" and not branch and v:
+                        branch = v
+        except OSError:
+            pass
+    return repo or DEFAULT_REPO_URL, branch or DEFAULT_REPO_BRANCH
+
+
+REPO_URL, REPO_BRANCH = load_source_config()
 
 
 def now_iso():
@@ -376,6 +400,7 @@ def require_systemd():
 
 def install_preflight():
     failures = 0
+    port = listen_port()
 
     def check(name, ok, detail="", warn=False):
         nonlocal failures
@@ -392,11 +417,11 @@ def install_preflight():
     for tool in ("python3", "curl", "openssl", "ip", "ss"):
         check(f"依赖命令 {tool}", shutil.which(tool) is not None, shutil.which(tool) or "未找到")
     if shutil.which("ss"):
-        udp443 = run("ss -H -lunp 'sport = :443' 2>/dev/null", check=False, capture=True)
-        occupied_by_other = bool(udp443.strip()) and "hysteria" not in udp443 and "users:((" in udp443
-        check("UDP 443 端口", not occupied_by_other, udp443.strip() or "未占用")
+        udp_bind = run(f"ss -H -lunp 'sport = :{port}' 2>/dev/null", check=False, capture=True)
+        occupied_by_other = bool(udp_bind.strip()) and "hysteria" not in udp_bind and "users:((" in udp_bind
+        check(f"UDP {port} 端口", not occupied_by_other, udp_bind.strip() or "未占用")
     else:
-        check("UDP 443 端口", True, "缺少 ss，已跳过", warn=True)
+        check(f"UDP {port} 端口", True, "缺少 ss，已跳过", warn=True)
     fw_tool = shutil.which("ufw") or shutil.which("firewall-cmd") or shutil.which("iptables") or shutil.which("nft")
     check("防火墙工具", True, fw_tool or "未检测到，安装仍可继续", warn=not bool(fw_tool))
     if failures:
@@ -455,6 +480,10 @@ def init_db():
                 reason TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pending_traffic (
+                username TEXT PRIMARY KEY,
+                bytes INTEGER NOT NULL DEFAULT 0
+            );
             CREATE INDEX IF NOT EXISTS idx_auth_events_user_time
                 ON auth_events(username, created_at);
             CREATE INDEX IF NOT EXISTS idx_auth_events_ip_time
@@ -473,6 +502,16 @@ def init_db():
             "api_secret": secrets.token_urlsafe(32),
             "public_host": public_host_default(),
             "client_sni": "www.bing.com",
+            "listen_port": "443",
+            "port_hopping": "",
+            "tls_mode": "self_signed",
+            "acme_domain": "",
+            "acme_email": "",
+            "masquerade_mode": "string",
+            "masquerade_proxy_url": "https://www.bing.com/",
+            "obfs_mode": "none",
+            "obfs_password": "",
+            "core_backup_keep": "3",
             "backup_keep": "20",
             "last_auto_backup_date": "",
             "traffic_control_enabled": "0",
@@ -483,11 +522,6 @@ def init_db():
                 "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
                 (key, value),
             )
-        con.execute(
-            "DELETE FROM settings WHERE key IN ("
-            "SELECT key FROM settings WHERE key=char(111,98,102,115)||'_password'"
-            ")"
-        )
         con.execute("UPDATE users SET speed_up_bps=0 WHERE speed_up_bps!=0")
         if schema_version > DB_SCHEMA_VERSION:
             raise SystemExit(f"数据库 schema 版本过高: {schema_version}，当前脚本仅支持 {DB_SCHEMA_VERSION}。")
@@ -516,7 +550,7 @@ def set_setting(key, value):
 
 def backup_db(reason="manual", quiet=False):
     init_db()
-    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     safe_reason = "".join(c for c in reason if c.isalnum() or c in ("-", "_")) or "backup"
     path = os.path.join(BACKUP_DIR, f"users-{ts}-{safe_reason}.db")
     with db() as src, sqlite3.connect(path) as dst:
@@ -541,7 +575,7 @@ def backup_db(reason="manual", quiet=False):
 
 
 def auto_backup_if_due():
-    today = dt.datetime.now().strftime("%Y-%m-%d")
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     if setting("last_auto_backup_date") == today:
         return
     backup_db("auto", quiet=True)
@@ -590,13 +624,138 @@ def arch_name():
     raise SystemExit(f"不支持的系统架构: {machine}")
 
 
+def listen_port():
+    raw = str(setting("listen_port", "443") or "443").strip()
+    if raw.isdigit() and 1 <= int(raw) <= 65535:
+        return int(raw)
+    return 443
+
+
+def parse_port_hopping(spec):
+    spec = str(spec or "").strip()
+    if not spec:
+        return None
+    match = re.fullmatch(r"(\d{1,5})-(\d{1,5})", spec)
+    if not match:
+        return None
+    start, end = int(match.group(1)), int(match.group(2))
+    if 1 <= start < end <= 65535:
+        return start, end
+    return None
+
+
+def is_ip_literal(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+    try:
+        ipaddress.ip_address(text.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def format_host_for_uri(host):
+    text = str(host or "").strip()
+    if not text:
+        return ""
+    stripped = text.strip("[]")
+    try:
+        ip_obj = ipaddress.ip_address(stripped)
+        return f"[{ip_obj.compressed}]" if ip_obj.version == 6 else ip_obj.compressed
+    except ValueError:
+        return text
+
+
+def cert_pin_sha256(cert_path=None):
+    cert_path = cert_path or CERT_PATH
+    if not os.path.isfile(cert_path) or not shutil.which("openssl"):
+        return ""
+    try:
+        res = subprocess.run(
+            ["openssl", "x509", "-in", cert_path, "-outform", "DER"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return ""
+        return hashlib.sha256(res.stdout).hexdigest()
+    except Exception:
+        return ""
+
+
+def fetch_hysteria_release_info(arch):
+    """Fetch official Hysteria2 release URL and SHA-256 digest, with fallback."""
+    fallback_url = f"https://download.hysteria.network/app/latest/hysteria-linux-{arch}"
+    api_url = "https://api.github.com/repos/apernet/hysteria/releases/latest"
+    asset_name = f"hysteria-linux-{arch}"
+    try:
+        req = urllib.request.Request(api_url, headers={"Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode())
+        for asset in data.get("assets", []):
+            if asset.get("name") == asset_name:
+                dl_url = asset.get("browser_download_url") or fallback_url
+                digest = str(asset.get("digest") or "")
+                expected = digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else ""
+                return dl_url, expected
+    except Exception as e:
+        log(f"hysteria release api fallback: {e}", "WARN")
+    return fallback_url, ""
+
+
+def verify_file_sha256(path, expected_hex):
+    if not expected_hex:
+        return
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if actual != expected_hex.lower():
+        raise SystemExit(f"下载文件 SHA-256 校验失败: 期望 {expected_hex}，实际 {actual}")
+
+
+def rotate_core_backups():
+    try:
+        keep = max(1, int(setting("core_backup_keep", "3") or "3"))
+    except ValueError:
+        keep = 3
+    if not os.path.isdir(BACKUP_DIR):
+        return
+    core_backups = sorted(
+        [
+            os.path.join(BACKUP_DIR, name)
+            for name in os.listdir(BACKUP_DIR)
+            if name.startswith("hysteria-") and os.path.isfile(os.path.join(BACKUP_DIR, name))
+        ]
+    )
+    for old in core_backups[:-keep]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+
 def install_hysteria_binary():
     arch = arch_name()
-    url = f"https://download.hysteria.network/app/latest/hysteria-linux-{arch}"
+    url, expected_sha = fetch_hysteria_release_info(arch)
     print(f"正在下载 Hysteria2 最新内核 linux-{arch}...")
-    run(f"curl -LfsS --retry 3 -o {HYSTERIA_BIN}.tmp {url}")
-    run(f"install -m 0755 {HYSTERIA_BIN}.tmp {HYSTERIA_BIN}")
-    run(f"rm -f {HYSTERIA_BIN}.tmp", check=False)
+    tmp_path = f"{HYSTERIA_BIN}.tmp.{os.getpid()}"
+    try:
+        run(f"curl -LfsS --retry 3 -o {shlex.quote(tmp_path)} {shlex.quote(url)}")
+        if expected_sha:
+            verify_file_sha256(tmp_path, expected_sha)
+            info("Hysteria2 内核 SHA-256 校验通过。")
+        else:
+            tip("未获取到 GitHub Release SHA-256 摘要，已使用官方 HTTPS 下载。")
+        run(f"install -m 0755 {shlex.quote(tmp_path)} {shlex.quote(HYSTERIA_BIN)}")
+    finally:
+        run(f"rm -f {shlex.quote(tmp_path)}", check=False)
     print(hysteria_version())
 
 
@@ -604,26 +763,32 @@ def update_hysteria_core():
     require_root()
     ensure_dirs()
     arch = arch_name()
-    url = f"https://download.hysteria.network/app/latest/hysteria-linux-{arch}"
+    url, expected_sha = fetch_hysteria_release_info(arch)
     tmp = f"/tmp/hysteria-linux-{arch}.{os.getpid()}"
-    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     backup_bin = os.path.join(BACKUP_DIR, f"hysteria-{ts}")
     print(f"正在下载 Hysteria2 最新内核 linux-{arch}...")
-    run(f"curl -LfsS --retry 3 -o {tmp} {url}")
-    run(f"chmod 755 {tmp}")
-    new_version = hysteria_version(tmp)
-    old_version = hysteria_version() if os.path.exists(HYSTERIA_BIN) else ""
-    if old_version and new_version == old_version:
-        run(f"rm -f {tmp}", check=False)
-        print("当前已是最新下载版本。")
-        return
-    backup_db("before-core-update", quiet=True)
-    if os.path.exists(HYSTERIA_BIN):
-        shutil.copy2(HYSTERIA_BIN, backup_bin)
-        os.chmod(backup_bin, 0o755)
-        print(f"旧内核已备份: {backup_bin}")
-    run(f"install -m 0755 {tmp} {HYSTERIA_BIN}")
-    run(f"rm -f {tmp}", check=False)
+    try:
+        run(f"curl -LfsS --retry 3 -o {shlex.quote(tmp)} {shlex.quote(url)}")
+        if expected_sha:
+            verify_file_sha256(tmp, expected_sha)
+            info("Hysteria2 新内核 SHA-256 校验通过。")
+        else:
+            tip("未获取到 GitHub Release SHA-256 摘要，已使用官方 HTTPS 下载。")
+        run(f"chmod 755 {shlex.quote(tmp)}")
+        new_version = hysteria_version(tmp)
+        old_version = hysteria_version() if os.path.exists(HYSTERIA_BIN) else ""
+        if old_version and new_version == old_version:
+            print("当前已是最新下载版本。")
+            return
+        backup_db("before-core-update", quiet=True)
+        if os.path.exists(HYSTERIA_BIN):
+            shutil.copy2(HYSTERIA_BIN, backup_bin)
+            os.chmod(backup_bin, 0o755)
+            print(f"旧内核已备份: {backup_bin}")
+        run(f"install -m 0755 {shlex.quote(tmp)} {shlex.quote(HYSTERIA_BIN)}")
+    finally:
+        run(f"rm -f {shlex.quote(tmp)}", check=False)
     run("systemctl restart hysteria-server.service", check=False)
     time.sleep(2)
     state = run("systemctl is-active hysteria-server.service 2>/dev/null", check=False, capture=True)
@@ -633,6 +798,7 @@ def update_hysteria_core():
         os.chmod(HYSTERIA_BIN, 0o755)
         run("systemctl restart hysteria-server.service", check=False)
         raise SystemExit("已回滚：hysteria-server 未能进入 active 状态。")
+    rotate_core_backups()
     print("内核更新完成，hysteria-server 已正常运行。")
     print(hysteria_version())
 
@@ -650,39 +816,93 @@ def ensure_cert():
     os.chmod(KEY_PATH, 0o600)
 
 
-def write_hysteria_config():
+def yaml_quote(value):
+    text = str(value or "").replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
+def render_hysteria_config():
+    """Render Hysteria2 server config.yaml from persisted settings."""
     api_secret = setting("api_secret")
-    text = f"""listen: :443
+    port = listen_port()
+    tls_mode = setting("tls_mode", "self_signed")
+    acme_domain = setting("acme_domain", "").strip()
+    acme_email = setting("acme_email", "").strip()
+    masquerade_mode = setting("masquerade_mode", "string")
+    masquerade_proxy_url = setting("masquerade_proxy_url", "https://www.bing.com/").strip() or "https://www.bing.com/"
+    obfs_mode = setting("obfs_mode", "none")
+    obfs_password = setting("obfs_password", "").strip()
 
-tls:
-  cert: {CERT_PATH}
-  key: {KEY_PATH}
-  sniGuard: disable
+    lines = [f"listen: :{port}", ""]
+    if tls_mode == "acme" and acme_domain:
+        lines.extend([
+            "acme:",
+            "  domains:",
+            f"    - {yaml_quote(acme_domain)}",
+        ])
+        if acme_email:
+            lines.append(f"  email: {yaml_quote(acme_email)}")
+        lines.extend(["  type: http", ""])
+    else:
+        lines.extend([
+            "tls:",
+            f"  cert: {CERT_PATH}",
+            f"  key: {KEY_PATH}",
+            "  sniGuard: disable",
+            "",
+        ])
 
-auth:
-  type: http
-  http:
-    url: http://{AUTH_HOST}:{AUTH_PORT}/auth
-    insecure: false
+    if obfs_mode == "salamander" and obfs_password:
+        lines.extend([
+            "obfs:",
+            "  type: salamander",
+            "  salamander:",
+            f"    password: {yaml_quote(obfs_password)}",
+            "",
+        ])
 
-ignoreClientBandwidth: false
+    lines.extend([
+        "auth:",
+        "  type: http",
+        "  http:",
+        f"    url: http://{AUTH_HOST}:{AUTH_PORT}/auth",
+        "    insecure: false",
+        "",
+        "ignoreClientBandwidth: false",
+        "",
+        "congestion:",
+        "  type: bbr",
+        "  bbrProfile: standard",
+        "",
+        "trafficStats:",
+        f"  listen: {STATS_HOST}:{STATS_PORT}",
+        f"  secret: {api_secret}",
+        "",
+    ])
 
-congestion:
-  type: bbr
-  bbrProfile: standard
+    if masquerade_mode == "proxy" and masquerade_proxy_url:
+        lines.extend([
+            "masquerade:",
+            "  type: proxy",
+            "  proxy:",
+            f"    url: {yaml_quote(masquerade_proxy_url)}",
+            "    rewriteHost: true",
+        ])
+    else:
+        lines.extend([
+            "masquerade:",
+            "  type: string",
+            "  string:",
+            "    content: ok",
+            "    statusCode: 200",
+            "    headers:",
+            "      content-type: text/plain",
+        ])
+    return "\n".join(lines) + "\n"
 
-trafficStats:
-  listen: {STATS_HOST}:{STATS_PORT}
-  secret: {api_secret}
 
-masquerade:
-  type: string
-  string:
-    content: ok
-    statusCode: 200
-    headers:
-      content-type: text/plain
-"""
+def write_hysteria_config():
+    text = render_hysteria_config()
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         f.write(text)
     os.chmod(CONFIG_PATH, 0o600)
@@ -770,16 +990,58 @@ WantedBy=timers.target
     run("systemctl daemon-reload")
 
 
-def open_firewall():
+def open_firewall_port(port, proto="udp"):
     if shutil.which("ufw") and run("ufw status 2>/dev/null | head -1", check=False, capture=True).lower().endswith("active"):
-        run("ufw allow 443/udp", check=False)
+        run(f"ufw allow {port}/{proto}", check=False)
         return
     if shutil.which("firewall-cmd") and run("firewall-cmd --state 2>/dev/null", check=False, capture=True) == "running":
-        run("firewall-cmd --permanent --add-port=443/udp", check=False)
+        run(f"firewall-cmd --permanent --add-port={port}/{proto}", check=False)
         run("firewall-cmd --reload", check=False)
         return
     if shutil.which("iptables"):
-        run("iptables -C INPUT -p udp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 443 -j ACCEPT", check=False)
+        run(f"iptables -C INPUT -p {proto} --dport {port} -j ACCEPT 2>/dev/null || iptables -I INPUT -p {proto} --dport {port} -j ACCEPT", check=False)
+    if shutil.which("ip6tables"):
+        run(f"ip6tables -C INPUT -p {proto} --dport {port} -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p {proto} --dport {port} -j ACCEPT", check=False)
+
+
+def open_firewall():
+    port = listen_port()
+    open_firewall_port(port, "udp")
+    if setting("tls_mode", "self_signed") == "acme":
+        open_firewall_port(80, "tcp")
+
+
+def sync_port_hopping_rules():
+    """Apply or clean UDP port hopping PREROUTING redirect rules."""
+    port = listen_port()
+    hopping = parse_port_hopping(setting("port_hopping", ""))
+    # Clean previous hy2_hopping rules first
+    if shutil.which("iptables"):
+        old_rules = run("iptables -t nat -S PREROUTING 2>/dev/null | grep 'hy2_hopping' || true", check=False, capture=True)
+        for line in old_rules.splitlines():
+            if line.startswith("-A PREROUTING "):
+                run("iptables -t nat -D PREROUTING " + line[len("-A PREROUTING "):], check=False)
+    if shutil.which("ip6tables"):
+        old_rules6 = run("ip6tables -t nat -S PREROUTING 2>/dev/null | grep 'hy2_hopping' || true", check=False, capture=True)
+        for line in old_rules6.splitlines():
+            if line.startswith("-A PREROUTING "):
+                run("ip6tables -t nat -D PREROUTING " + line[len("-A PREROUTING "):], check=False)
+    if not hopping:
+        return
+    start, end = hopping
+    open_firewall_port(f"{start}:{end}", "udp")
+    if shutil.which("iptables"):
+        run(
+            f"iptables -t nat -A PREROUTING -p udp --dport {start}:{end} "
+            f"-m comment --comment hy2_hopping -j REDIRECT --to-ports {port}",
+            check=False,
+        )
+    if shutil.which("ip6tables"):
+        run(
+            f"ip6tables -t nat -A PREROUTING -p udp --dport {start}:{end} "
+            f"-m comment --comment hy2_hopping -j REDIRECT --to-ports {port}",
+            check=False,
+        )
 
 
 def default_iface():
@@ -880,17 +1142,25 @@ def traffic_control_targets():
     return targets
 
 
-def nft_script_for_targets(targets):
+def nft_script_for_targets(targets, sport=None):
+    sport = int(sport or listen_port())
     elements4 = []
     elements6 = []
+    seen4 = set()
+    seen6 = set()
     for target in targets:
         mark = f"0x{target['mark']:x}"
         for version, ip, port in target["endpoints"]:
+            key = (ip, port)
             item = f"{ip} . {port} : {mark} timeout 10m"
             if version == 6:
-                elements6.append(item)
+                if key not in seen6:
+                    seen6.add(key)
+                    elements6.append(item)
             else:
-                elements4.append(item)
+                if key not in seen4:
+                    seen4.add(key)
+                    elements4.append(item)
     element4_text = ""
     element6_text = ""
     if elements4:
@@ -910,8 +1180,8 @@ def nft_script_for_targets(targets):
   }}
   chain output {{
     type route hook output priority mangle; policy accept;
-    udp sport 443 meta mark set ip daddr . udp dport map @marks4;
-    udp sport 443 meta mark set ip6 daddr . udp dport map @marks6;
+    udp sport {sport} meta mark set ip daddr . udp dport map @marks4;
+    udp sport {sport} meta mark set ip6 daddr . udp dport map @marks6;
   }}
 }}
 """
@@ -920,7 +1190,10 @@ def nft_script_for_targets(targets):
 def clear_traffic_control(quiet=False):
     iface = traffic_control_iface()
     if iface:
-        run(f"tc qdisc del dev {shlex.quote(iface)} root", check=False, capture=True)
+        qiface = shlex.quote(iface)
+        qdisc = run(f"tc qdisc show dev {qiface} 2>/dev/null", check=False, capture=True)
+        if "qdisc htb 1:" in qdisc:
+            run(f"tc qdisc del dev {qiface} root", check=False, capture=True)
     run(f"nft delete table inet {TC_TABLE}", check=False, capture=True)
     if not quiet:
         info("服务端平滑限速规则已清理。")
@@ -1075,6 +1348,7 @@ def install():
     write_hysteria_config()
     write_systemd_units()
     open_firewall()
+    sync_port_hopping_rules()
     run("systemctl enable --now hy2-auth.service hysteria-server.service hy2-monitor.timer")
     print("安装完成。输入 hy2 打开管理菜单。")
 
@@ -1089,6 +1363,7 @@ def sync_config(restart=True):
     write_hysteria_config()
     write_systemd_units()
     open_firewall()
+    sync_port_hopping_rules()
     run(f"ln -sf {APP_DIR}/hy2.sh /usr/local/bin/hy2", check=False)
     run("systemctl daemon-reload")
     run("systemctl enable hy2-auth.service hysteria-server.service hy2-monitor.timer", check=False)
@@ -1165,13 +1440,14 @@ def update_manager_script():
             run("/usr/local/bin/hy2 sync-config", check=False)
         print("已回滚到更新前版本。", flush=True)
 
+    repo_url, repo_branch = load_source_config()
     run(f"rm -rf {q_tmp} {q_backup}", check=False)
     try:
         current_version = f"v{APP_VERSION}"
         print_kv_block([["当前版本", current_version]], label_width=10)
-        step("正在拉取 hy2-manager 最新脚本...")
-        if subprocess.run(f"git clone --quiet --depth 1 --branch {shlex.quote(REPO_BRANCH)} {shlex.quote(REPO_URL)} {q_tmp}", shell=True).returncode != 0:
-            run(f"git clone --quiet --depth 1 {shlex.quote(REPO_URL)} {q_tmp}")
+        step(f"正在拉取 proxy-manager 最新脚本 ({repo_url} @ {repo_branch})...")
+        if subprocess.run(f"git clone --quiet --depth 1 --branch {shlex.quote(repo_branch)} {shlex.quote(repo_url)} {q_tmp}", shell=True).returncode != 0:
+            run(f"git clone --quiet --depth 1 {shlex.quote(repo_url)} {q_tmp}")
         remote_version = manager_version_from_file(os.path.join(tmp_dir, "hy2ctl.py"))
         print_kv_block([["远程版本", remote_version]], label_width=10)
         if remote_version == current_version:
@@ -1233,6 +1509,8 @@ def uninstall():
         return
     run("systemctl disable --now hysteria-server.service hy2-auth.service hy2-monitor.timer hy2-monitor.service", check=False)
     clear_traffic_control(quiet=True)
+    set_setting("port_hopping", "")
+    sync_port_hopping_rules()
     for path in (
         "/etc/systemd/system/hysteria-server.service",
         "/etc/systemd/system/hy2-auth.service",
@@ -1491,15 +1769,33 @@ def get_user(username):
 
 
 def client_config_text(row):
-    host = setting("public_host", public_host_default())
-    sni = setting("client_sni", "www.bing.com")
+    host = format_host_for_uri(setting("public_host", public_host_default()))
+    port = listen_port()
+    hopping = parse_port_hopping(setting("port_hopping", ""))
+    tls_mode = setting("tls_mode", "self_signed")
+    acme_domain = setting("acme_domain", "").strip()
+    sni = acme_domain if (tls_mode == "acme" and acme_domain) else setting("client_sni", "www.bing.com")
+    server_addr = f"{host}:{port}" if not hopping else f"{host}:{port},{hopping[0]}-{hopping[1]}"
     lines = [
-        f"server: {host}:443",
+        f"server: {server_addr}",
         f"auth: {row['username']}:{row['password']}",
-        "tls:",
-        f"  sni: {sni}",
-        "  insecure: true",
     ]
+    if sni and not is_ip_literal(sni):
+        lines.extend(["tls:", f"  sni: {sni}"])
+    elif tls_mode != "acme":
+        lines.append("tls:")
+    if tls_mode != "acme":
+        lines.append("  insecure: true")
+        pin = cert_pin_sha256()
+        if pin:
+            lines.append(f"  pinSHA256: {pin}")
+    if setting("obfs_mode", "none") == "salamander" and setting("obfs_password", ""):
+        lines.extend([
+            "obfs:",
+            "  type: salamander",
+            "  salamander:",
+            f"    password: {setting('obfs_password', '')}",
+        ])
     speed_up = per_device_speed_bps(row, "speed_up_bps")
     speed_down = per_device_speed_bps(row, "speed_down_bps")
     if speed_up or speed_down:
@@ -1518,29 +1814,48 @@ def client_config_text(row):
 
 
 def client_uri(row):
-    host = setting("public_host", public_host_default())
-    sni = setting("client_sni", "www.bing.com")
+    """Build official Hysteria2 URI per https://v2.hysteria.network/docs/developers/URI-Scheme/."""
+    host = format_host_for_uri(setting("public_host", public_host_default()))
+    port = listen_port()
+    hopping = parse_port_hopping(setting("port_hopping", ""))
+    tls_mode = setting("tls_mode", "self_signed")
+    acme_domain = setting("acme_domain", "").strip()
+    sni = acme_domain if (tls_mode == "acme" and acme_domain) else setting("client_sni", "www.bing.com")
     auth = urllib.parse.quote(f"{row['username']}:{row['password']}", safe=":")
-    params = {
-        "peer": sni,
-        "insecure": "1",
-        "sni": sni,
-    }
-    speed_up = per_device_speed_bps(row, "speed_up_bps")
-    speed_down = per_device_speed_bps(row, "speed_down_bps")
-    if speed_up:
-        params["upmbps"] = f"{speed_up * 8 / 1000 / 1000:.2f}"
-    if speed_down:
-        params["downmbps"] = f"{speed_down * 8 / 1000 / 1000:.2f}"
+
+    params = []
+    if sni and not is_ip_literal(sni):
+        params.append(("sni", sni))
+    if tls_mode != "acme":
+        params.append(("insecure", "1"))
+        pin = cert_pin_sha256()
+        if pin:
+            params.append(("pinSHA256", pin))
+    if setting("obfs_mode", "none") == "salamander" and setting("obfs_password", ""):
+        params.append(("obfs", "salamander"))
+        params.append(("obfs-password", setting("obfs_password", "")))
+    if hopping:
+        params.append(("mport", f"{hopping[0]}-{hopping[1]}"))
+
     query = urllib.parse.urlencode(params)
-    return f"hysteria2://{auth}@{host}:443/?{query}"
+    fragment = urllib.parse.quote(row["username"], safe="")
+    if query:
+        return f"hysteria2://{auth}@{host}:{port}/?{query}#{fragment}"
+    return f"hysteria2://{auth}@{host}:{port}/#{fragment}"
 
 
 def print_node_info(row, include_config=True):
     host = setting("public_host", public_host_default())
-    sni = setting("client_sni", "www.bing.com")
+    port = listen_port()
+    hopping = parse_port_hopping(setting("port_hopping", ""))
+    tls_mode = setting("tls_mode", "self_signed")
+    acme_domain = setting("acme_domain", "").strip()
+    sni = acme_domain if (tls_mode == "acme" and acme_domain) else setting("client_sni", "www.bing.com")
     used, remain, total = quota_summary(row)
     total_speed, each_speed = speed_policy_text(row)
+    port_text = f"{port}/UDP" + (f" (跳跃 {hopping[0]}-{hopping[1]})" if hopping else "")
+    tls_text = f"ACME ({acme_domain})" if (tls_mode == "acme" and acme_domain) else "自签证书(insecure + pinSHA256)"
+    obfs_text = "Salamander" if setting("obfs_mode", "none") == "salamander" else "关闭"
     print()
     hr("=")
     print()
@@ -1549,11 +1864,12 @@ def print_node_info(row, include_config=True):
     print_kv_block(
         [
             ("IP", host),
-            ("端口", "443/UDP"),
+            ("端口", port_text),
             ("协议", "Hysteria2"),
             ("认证", row["username"] + ":" + row["password"]),
-            ("TLS", "自签证书(insecure)"),
-            ("SNI", sni),
+            ("TLS", tls_text),
+            ("SNI", sni if (sni and not is_ip_literal(sni)) else "(已省略)"),
+            ("混淆", obfs_text),
             ("设备限制", str(row["max_devices"]) if row["max_devices"] else "无限制"),
             ("下载限速", total_speed),
             ("上传限速", each_speed),
@@ -1573,10 +1889,10 @@ def print_node_info(row, include_config=True):
         label_width=10,
     )
     print()
-    print("Hysteria2 URI:")
+    print("Hysteria2 URI (官方标准):")
     print(hi(client_uri(row)))
     print()
-    tip("URI 已包含节点基础信息和下载限速参数；上传固定不限速。")
+    tip("URI 严格遵循官方 Hysteria2 规范（不含非标带宽字段）；若需客户端 YAML 限速配置可使用独立客户端配置。")
     print()
     hr("=")
     print()
@@ -1606,6 +1922,8 @@ def edit_user():
             ),
         )
     info("用户已更新。")
+    if data["password"] != row["password"] or is_expired_value(data["expire_at"]):
+        kick_users([username])
     refresh_traffic_control_if_enabled()
 
 
@@ -1615,6 +1933,8 @@ def update_user_field(username, field, value, label):
     with db() as con:
         con.execute(f"UPDATE users SET {field}=?, updated_at=? WHERE username=?", (value, now_iso(), username))
     info(f"用户 {label} 修改成功 [用户名: {username}]")
+    if field == "password" or (field == "expire_at" and is_expired_value(value)):
+        kick_users([username])
     if field == "speed_down_bps":
         refresh_traffic_control_if_enabled()
 
@@ -1876,20 +2196,29 @@ def record_auth_event(username, addr, ok, reason, tx=0):
         log(f"record_auth_event failed: {e}", "ERROR")
 
 
-def reserve_auth_device(username, ip, max_devices, window_seconds=DEVICE_AUTH_WINDOW_SECONDS):
-    if not max_devices or not ip:
-        return True
-    now_ts = time.time()
-    cutoff = now_ts - window_seconds
-    with AUTH_DEVICE_LOCK:
-        devices = AUTH_DEVICE_CACHE.setdefault(username, {})
-        stale = [seen_ip for seen_ip, seen_at in devices.items() if seen_at < cutoff]
-        for seen_ip in stale:
-            devices.pop(seen_ip, None)
-        if ip in devices or len(devices) < max_devices:
-            devices[ip] = now_ts
-            return True
-        return False
+def load_pending_spool():
+    if not os.path.isfile(PENDING_TRAFFIC_SPOOL):
+        return {}
+    try:
+        with open(PENDING_TRAFFIC_SPOOL, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {str(k): int(v) for k, v in data.items() if int(v) > 0} if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_pending_spool(deltas):
+    if not deltas:
+        try:
+            os.remove(PENDING_TRAFFIC_SPOOL)
+        except FileNotFoundError:
+            pass
+        return
+    tmp = f"{PENDING_TRAFFIC_SPOOL}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(deltas, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, PENDING_TRAFFIC_SPOOL)
 
 
 def due_for_reset(row, now=None):
@@ -1914,57 +2243,89 @@ def monitor():
     init_db()
     auto_backup_if_due()
     now = dt.datetime.now(dt.timezone.utc)
+    spool = load_pending_spool()
     traffic = stats_get("/traffic?clear=1") or {}
     online = stats_get("/online") or {}
+
+    combined_deltas = dict(spool)
+    if isinstance(traffic, dict):
+        for username, counters in traffic.items():
+            if not isinstance(counters, dict):
+                continue
+            delta = int(counters.get("tx", 0)) + int(counters.get("rx", 0))
+            if delta > 0:
+                combined_deltas[username] = combined_deltas.get(username, 0) + delta
+
     to_kick = []
-    with db() as con:
-        rows = con.execute("SELECT * FROM users").fetchall()
-        for r in rows:
-            username = r["username"]
-            used_add = 0
-            tx_add = 0
-            rx_add = 0
-            if username in traffic:
-                tx_add = int(traffic[username].get("tx", 0))
-                rx_add = int(traffic[username].get("rx", 0))
-                used_add = tx_add + rx_add
-            if due_for_reset(r, now):
-                con.execute(
-                    "UPDATE users SET traffic_used_bytes=0,last_reset=?,updated_at=? WHERE username=?",
-                    (now.isoformat(), now_iso(), username),
-                )
-                current_used = 0
-            else:
-                current_used = int(r["traffic_used_bytes"])
-            if used_add:
-                current_used += used_add
-                con.execute(
-                    "UPDATE users SET traffic_used_bytes=?,updated_at=? WHERE username=?",
-                    (current_used, now_iso(), username),
-                )
-            limit = int(r["traffic_limit_bytes"])
-            if limit and current_used >= limit and r["enabled"]:
-                con.execute("UPDATE users SET enabled=0,updated_at=? WHERE username=?", (now_iso(), username))
-                to_kick.append(username)
-                log(f"disabled {username}: traffic quota exceeded", "TRAFFIC")
-            if r["enabled"] and is_expired_value(r["expire_at"], now):
-                con.execute("UPDATE users SET enabled=0,updated_at=? WHERE username=?", (now_iso(), username))
-                to_kick.append(username)
-                log(f"disabled {username}: expired", "TRAFFIC")
-            max_devices = int(r["max_devices"])
-            if max_devices and int(online.get(username, 0)) > max_devices:
-                to_kick.append(username)
-                log(f"kicked {username}: device limit exceeded", "TRAFFIC")
-        con.execute(
-            "DELETE FROM auth_events WHERE id NOT IN "
-            "(SELECT id FROM auth_events ORDER BY id DESC LIMIT 10000)"
-        )
+    try:
+        with db() as con:
+            pending_rows = con.execute("SELECT username, bytes FROM pending_traffic").fetchall()
+            for prow in pending_rows:
+                u = prow["username"]
+                combined_deltas[u] = combined_deltas.get(u, 0) + int(prow["bytes"] or 0)
+            con.execute("DELETE FROM pending_traffic")
+
+            rows = con.execute("SELECT * FROM users").fetchall()
+            for r in rows:
+                username = r["username"]
+                used_add = combined_deltas.pop(username, 0)
+                if due_for_reset(r, now):
+                    con.execute(
+                        "UPDATE users SET traffic_used_bytes=0,last_reset=?,updated_at=? WHERE username=?",
+                        (now.isoformat(), now_iso(), username),
+                    )
+                    current_used = 0
+                else:
+                    current_used = int(r["traffic_used_bytes"])
+                if used_add:
+                    current_used += used_add
+                    con.execute(
+                        "UPDATE users SET traffic_used_bytes=?,updated_at=? WHERE username=?",
+                        (current_used, now_iso(), username),
+                    )
+                limit = int(r["traffic_limit_bytes"])
+                if limit and current_used >= limit and r["enabled"]:
+                    con.execute("UPDATE users SET enabled=0,updated_at=? WHERE username=?", (now_iso(), username))
+                    to_kick.append(username)
+                    log(f"disabled {username}: traffic quota exceeded", "TRAFFIC")
+                if r["enabled"] and is_expired_value(r["expire_at"], now):
+                    con.execute("UPDATE users SET enabled=0,updated_at=? WHERE username=?", (now_iso(), username))
+                    to_kick.append(username)
+                    log(f"disabled {username}: expired", "TRAFFIC")
+                max_devices = int(r["max_devices"])
+                if max_devices and int(online.get(username, 0)) > max_devices:
+                    to_kick.append(username)
+                    log(f"kicked {username}: device limit exceeded", "TRAFFIC")
+            for u, leftover in combined_deltas.items():
+                if leftover > 0:
+                    con.execute(
+                        "INSERT INTO pending_traffic(username, bytes) VALUES(?, ?) "
+                        "ON CONFLICT(username) DO UPDATE SET bytes=bytes+excluded.bytes",
+                        (u, leftover),
+                    )
+            con.execute(
+                "DELETE FROM auth_events WHERE id NOT IN "
+                "(SELECT id FROM auth_events ORDER BY id DESC LIMIT 10000)"
+            )
+        save_pending_spool({})
+    except Exception as e:
+        log(f"monitor db commit failed, spooling traffic deltas: {e}", "ERROR")
+        save_pending_spool(combined_deltas)
+        raise
+
     kick_users(sorted(set(to_kick)))
     refresh_traffic_control_if_enabled()
 
 
 class AuthHandler(http.server.BaseHTTPRequestHandler):
     server_version = "hy2-manager-auth/1.0"
+
+    def setup(self):
+        super().setup()
+        try:
+            self.request.settimeout(5)
+        except Exception:
+            pass
 
     def do_POST(self):
         try:
@@ -1990,10 +2351,11 @@ class AuthHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if size > MAX_AUTH_BODY:
+            if size < 0 or size > MAX_AUTH_BODY:
                 deny("bad json")
                 return
-            payload = json.loads(self.rfile.read(size).decode() or "{}")
+            raw_body = self.rfile.read(size).decode() if size > 0 else "{}"
+            payload = json.loads(raw_body or "{}")
         except Exception:
             deny("bad json")
             return
@@ -2023,9 +2385,6 @@ class AuthHandler(http.server.BaseHTTPRequestHandler):
             if int(online.get(username, 0)) >= max_devices:
                 deny("device limit")
                 return
-        if max_devices and not reserve_auth_device(username, split_ip(addr), max_devices):
-            deny("device limit")
-            return
         record_auth_event(username, addr, True, "ok", tx)
         self.reply({"ok": True, "id": username})
 
@@ -2215,7 +2574,7 @@ def status():
 
 
 def user_data_checks(con):
-    today = dt.date.today().isoformat()
+    today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     checks = []
     empty_users = con.execute("SELECT count(*) FROM users WHERE username='' OR password=''").fetchone()[0]
     checks.append(("用户基础字段", empty_users == 0, f"{empty_users} 条空用户名/密码", False))
@@ -2301,8 +2660,9 @@ def doctor():
     except Exception as e:
         integrity = str(e)
     check("SQLite 数据库完整性", integrity == "ok", integrity)
+    port = listen_port()
     sockets = run("ss -H -lunpt 2>/dev/null; ss -H -lntp 2>/dev/null", check=False, capture=True)
-    check("UDP 443 监听", ":443" in sockets and "hysteria" in sockets, "应为 hysteria 监听 :443/udp")
+    check(f"UDP {port} 监听", f":{port}" in sockets and "hysteria" in sockets, f"应为 hysteria 监听 :{port}/udp")
     check("认证后端仅本地监听", "127.0.0.1:28787" in sockets, "127.0.0.1:28787")
     check("统计接口仅本地监听", "127.0.0.1:28788" in sockets, "127.0.0.1:28788")
     config_text = ""
@@ -2312,7 +2672,11 @@ def doctor():
     except OSError:
         pass
     if config_text:
-        check("Hysteria 配置无旧混淆残留", "salamander" not in config_text and "obfs:" not in config_text)
+        obfs_enabled = setting("obfs_mode", "none") == "salamander"
+        if obfs_enabled:
+            check("Hysteria 混淆配置一致", "salamander" in config_text)
+        else:
+            check("Hysteria 配置无未启用混淆残留", "salamander" not in config_text and "obfs:" not in config_text)
     auth_ok = False
     try:
         req = urllib.request.Request(f"http://{AUTH_HOST}:{AUTH_PORT}/auth", data=b"{}", method="POST")
@@ -2504,12 +2868,24 @@ def clear_auth_history():
 
 def settings_menu():
     def show_settings():
+        port = listen_port()
+        hopping = setting("port_hopping", "") or "关闭"
+        tls_mode = setting("tls_mode", "self_signed")
+        tls_label = f"ACME ({setting('acme_domain', '')})" if tls_mode == "acme" else "自签证书"
+        masq_mode = setting("masquerade_mode", "string")
+        masq_label = f"反代 ({setting('masquerade_proxy_url', '')})" if masq_mode == "proxy" else "200 ok 字符串"
+        obfs_label = "Salamander" if setting("obfs_mode", "none") == "salamander" else "关闭"
         print()
         print("当前设置")
         hr("-")
         print_kv_block([
             ["公开地址", setting("public_host", public_host_default())],
+            ["监听端口", f"{port}/UDP"],
+            ["端口跳跃", hopping],
+            ["TLS 模式", tls_label],
             ["客户端 SNI", setting("client_sni", "www.bing.com")],
+            ["伪装模式", masq_label],
+            ["混淆模式", obfs_label],
             ["备份保留", setting("backup_keep", "20") + " 份"],
         ], label_width=10)
 
@@ -2529,6 +2905,98 @@ def settings_menu():
         else:
             print("已取消。")
 
+    def update_listen_port():
+        value = input(f"请输入监听 UDP 端口 [1-65535] (当前 {listen_port()}，留空取消): ").strip()
+        if not value:
+            print("已取消。")
+            return
+        if not (value.isdigit() and 1 <= int(value) <= 65535):
+            error("端口号无效。")
+            return
+        set_setting("listen_port", value)
+        sync_config(restart=True)
+        info(f"监听端口已更新为 {value}/UDP。")
+
+    def update_port_hopping():
+        value = input("请输入 UDP 端口跳跃范围（例如 20000-40000，输入 off 关闭，留空取消）: ").strip()
+        if not value:
+            print("已取消。")
+            return
+        if value.lower() in ("off", "none", "0"):
+            set_setting("port_hopping", "")
+            sync_config(restart=False)
+            info("端口跳跃已关闭。")
+            return
+        if not parse_port_hopping(value):
+            error("端口范围格式错误，应为 start-end 且 start < end，例如 20000-40000。")
+            return
+        set_setting("port_hopping", value)
+        sync_config(restart=False)
+        info(f"端口跳跃已设置为 {value}。")
+
+    def update_tls_mode():
+        mode = input("选择 TLS 模式: 1=自签证书, 2=ACME 自动域名证书 (留空取消): ").strip()
+        if not mode:
+            print("已取消。")
+            return
+        if mode == "1":
+            set_setting("tls_mode", "self_signed")
+            sync_config(restart=True)
+            info("已切换为自签证书模式。")
+        elif mode == "2":
+            domain = input("请输入已解析到本机的域名: ").strip()
+            if not domain or is_ip_literal(domain):
+                error("ACME 模式必须填写有效域名。")
+                return
+            email = input("请输入 ACME 邮箱（可选）: ").strip()
+            set_setting("tls_mode", "acme")
+            set_setting("acme_domain", domain)
+            set_setting("acme_email", email)
+            set_setting("client_sni", domain)
+            sync_config(restart=True)
+            info(f"已切换为 ACME 模式（域名: {domain}）。")
+        else:
+            print("无效选项。")
+
+    def update_masquerade_mode():
+        mode = input("选择伪装模式: 1=200 ok 字符串, 2=反代真实网站 (留空取消): ").strip()
+        if not mode:
+            print("已取消。")
+            return
+        if mode == "1":
+            set_setting("masquerade_mode", "string")
+            sync_config(restart=True)
+            info("已切换为 200 ok 伪装。")
+        elif mode == "2":
+            url = input(f"请输入反代目标 URL [默认 https://www.bing.com/]: ").strip() or "https://www.bing.com/"
+            if not (url.startswith("https://") or url.startswith("http://")):
+                error("URL 必须以 https:// 或 http:// 开头。")
+                return
+            set_setting("masquerade_mode", "proxy")
+            set_setting("masquerade_proxy_url", url)
+            sync_config(restart=True)
+            info(f"已切换为反代伪装: {url}")
+        else:
+            print("无效选项。")
+
+    def update_obfs_mode():
+        mode = input("选择混淆模式: 1=关闭, 2=Salamander (留空取消): ").strip()
+        if not mode:
+            print("已取消。")
+            return
+        if mode == "1":
+            set_setting("obfs_mode", "none")
+            sync_config(restart=True)
+            info("已关闭 Salamander 混淆。")
+        elif mode == "2":
+            pw = input("请输入 Salamander 混淆密码（留空随机生成）: ").strip() or secrets.token_urlsafe(16)
+            set_setting("obfs_mode", "salamander")
+            set_setting("obfs_password", pw)
+            sync_config(restart=True)
+            info("已启用 Salamander 混淆并同步配置。")
+        else:
+            print("无效选项。")
+
     def update_backup_keep():
         value = input("请输入备份保留数量\n(默认: 20): ").strip() or "20"
         if value.isdigit() and int(value) >= 1:
@@ -2543,12 +3011,22 @@ def settings_menu():
             ("1", "修改公开地址"),
             ("2", "修改客户端 SNI"),
             ("3", "修改备份保留数量"),
+            ("4", "修改监听 UDP 端口"),
+            ("5", "设置 UDP 端口跳跃"),
+            ("6", "切换 TLS 模式（自签 / ACME）"),
+            ("7", "切换伪装模式（字符串 / 反代网站）"),
+            ("8", "切换混淆模式（关闭 / Salamander）"),
         ],
-        "0-3",
+        "0-8",
         {
             "1": update_public_host,
             "2": update_client_sni,
             "3": update_backup_keep,
+            "4": update_listen_port,
+            "5": update_port_hopping,
+            "6": update_tls_mode,
+            "7": update_masquerade_mode,
+            "8": update_obfs_mode,
         },
         before_render=show_settings,
     )

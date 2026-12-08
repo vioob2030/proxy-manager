@@ -2,16 +2,17 @@
 set -Eeuo pipefail
 
 # Compatibility launcher for the classic Toyo ssrmu.sh menu on modern Linux.
-# Optimizations in v0.3.0:
+# Optimizations in v0.4.0:
 # - Uses isolated /usr/local/bin/ssrmu-python2 instead of overriding /usr/local/bin/python.
-# - Verifies TLS certificates by default (set SSR_INSECURE_DOWNLOAD=1 only if needed).
-# - Preserves Hysteria2 443/udp iptables rule after iptables-restore on dual-stack hosts.
-# - Reduces background patch watcher overhead and adds status/check subcommands.
+# - Fixes ARM64 (aarch64) jq compatibility by binding system jq instead of broken x86 jq-linux32.
+# - Prevents Debian bullseye archive injection on Ubuntu; cleans Python 2.7 source tarballs after build.
+# - Preserves dynamic Hysteria2 UDP port & AnyTLS TCP port rules across iptables/ip6tables restore.
+# - Adds 'ssr uninstall' subcommand for isolated removal.
 
 PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin
 export PATH
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 ORIGINAL_URL="${SSR_ORIGINAL_URL:-https://raw.githubusercontent.com/ToyoDAdoubiBackup/doubi/master/ssrmu.sh}"
 WORKDIR="${SSR_WORKDIR:-/root}"
 ORIGINAL_SCRIPT="${SSR_ORIGINAL_SCRIPT:-${WORKDIR}/ssrmu-origin.sh}"
@@ -41,7 +42,8 @@ load_os(){
   fi
 }
 
-is_debian_like(){ [[ "${OS_ID} ${OS_LIKE}" == *debian* || "${OS_ID} ${OS_LIKE}" == *ubuntu* ]]; }
+is_debian(){ [[ "${OS_ID}" == "debian" ]]; }
+is_debian_like(){ [[ "${OS_ID}" == "debian" || "${OS_ID}" == "ubuntu" || "${OS_ID} ${OS_LIKE}" == *debian* || "${OS_ID} ${OS_LIKE}" == *ubuntu* ]]; }
 is_rhel_like(){ [[ "${OS_ID} ${OS_LIKE}" == *rhel* || "${OS_ID} ${OS_LIKE}" == *fedora* || "${OS_ID} ${OS_LIKE}" == *centos* || "${OS_ID} ${OS_LIKE}" == *rocky* || "${OS_ID} ${OS_LIKE}" == *alma* ]]; }
 
 download_file(){
@@ -84,16 +86,16 @@ install_base_deps(){
   if is_debian_like; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
-    apt-get install -y --no-install-recommends wget curl ca-certificates unzip cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
+    apt-get install -y --no-install-recommends wget curl ca-certificates unzip jq cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
   elif is_rhel_like; then
     local pm="yum"; exists dnf && pm="dnf"
     ${pm} -y makecache || true
-    ${pm} -y install wget curl ca-certificates unzip cronie iptables iptables-services net-tools procps-ng sed grep gawk coreutils tar gzip xz vim-minimal || true
+    ${pm} -y install wget curl ca-certificates unzip jq cronie iptables iptables-services net-tools procps-ng sed grep gawk coreutils tar gzip xz vim-minimal || true
   else
     warn "未识别系统 ${OS_ID}，尝试使用 apt 兼容方式安装依赖"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y || true
-    apt-get install -y --no-install-recommends wget curl ca-certificates unzip cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
+    apt-get install -y --no-install-recommends wget curl ca-certificates unzip jq cron iptables net-tools procps sed grep gawk coreutils tar gzip xz-utils vim-tiny || true
   fi
   exists wget || exists curl || fatal "需要 wget 或 curl"
   exists unzip || fatal "需要 unzip"
@@ -145,7 +147,7 @@ link_python2(){
 }
 
 install_python2_archive(){
-  is_debian_like || return 1
+  is_debian || return 1
   info "尝试从 Debian bullseye 归档源安装 Python 2.7..."
   local src="/etc/apt/sources.list.d/ssrmu2-python2-bullseye.list"
   local pref="/etc/apt/preferences.d/ssrmu2-python2-bullseye"
@@ -186,6 +188,8 @@ build_python2(){
   make altinstall
   echo "${PY2_PREFIX}/lib" >/etc/ld.so.conf.d/python2.7-local.conf
   ldconfig || true
+  cd /
+  rm -rf /usr/local/src/Python-2.7.18 /usr/local/src/Python-2.7.18.tgz
 }
 
 ensure_python2(){
@@ -218,17 +222,17 @@ ensure_cron(){
 
 install_iptables_restore_unit(){
   exists systemctl || return 0
-  # After restoring SSR iptables rules, preserve Hysteria2 443/udp allow rule if Hysteria2 is installed.
+  # After restoring SSR iptables rules, preserve Hysteria2 UDP port and AnyTLS TCP port rules.
   cat >/etc/systemd/system/ssr-iptables-restore.service <<'EOF'
 [Unit]
-Description=Restore iptables rules for ShadowsocksR (Hysteria2 coexistence-safe)
+Description=Restore iptables rules for ShadowsocksR (Hysteria2/AnyTLS coexistence-safe)
 DefaultDependencies=no
 Before=network-pre.target
 Wants=network-pre.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'test -s /etc/iptables.up.rules && command -v iptables-restore >/dev/null 2>&1 && iptables-restore < /etc/iptables.up.rules || true; test -s /etc/ip6tables.up.rules && command -v ip6tables-restore >/dev/null 2>&1 && ip6tables-restore < /etc/ip6tables.up.rules || true; if command -v iptables >/dev/null 2>&1; then if [ -f /etc/hysteria/config.yaml ]; then iptables -C INPUT -p udp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 443 -j ACCEPT || true; fi; if [ -f /etc/anytls/config.env ]; then ap=$(grep -E "^LISTEN_PORT=" /etc/anytls/config.env | head -n 1 | cut -d= -f2 | tr -d "\"\r"); case "$ap" in ""|*[!0-9]*) ;; *) iptables -C INPUT -p tcp --dport "$ap" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$ap" -j ACCEPT || true ;; esac; fi; fi'
+ExecStart=/bin/sh -c 'test -s /etc/iptables.up.rules && command -v iptables-restore >/dev/null 2>&1 && iptables-restore < /etc/iptables.up.rules || true; test -s /etc/ip6tables.up.rules && command -v ip6tables-restore >/dev/null 2>&1 && ip6tables-restore < /etc/ip6tables.up.rules || true; hp=""; if [ -f /etc/hysteria/config.yaml ]; then hp=$(sed -n "s/^listen:[[:space:]]*.*:\([0-9][0-9]*\).*/\1/p" /etc/hysteria/config.yaml | head -n 1); hp=${hp:-443}; fi; ap=""; if [ -f /etc/anytls/config.env ]; then ap=$(grep -E "^LISTEN_PORT=" /etc/anytls/config.env | head -n 1 | cut -d= -f2 | tr -d "\"\r"); fi; for fw in iptables ip6tables; do command -v "$fw" >/dev/null 2>&1 || continue; case "$hp" in ""|*[!0-9]*) ;; *) "$fw" -C INPUT -p udp --dport "$hp" -j ACCEPT 2>/dev/null || "$fw" -I INPUT -p udp --dport "$hp" -j ACCEPT || true ;; esac; case "$ap" in ""|*[!0-9]*) ;; *) "$fw" -C INPUT -p tcp --dport "$ap" -j ACCEPT 2>/dev/null || "$fw" -I INPUT -p tcp --dport "$ap" -j ACCEPT || true ;; esac; done'
 RemainAfterExit=yes
 
 [Install]
@@ -236,6 +240,17 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable ssr-iptables-restore.service >/dev/null 2>&1 || true
+}
+
+ensure_ssr_jq(){
+  local ssr_jq="/usr/local/shadowsocksr/jq"
+  local sys_jq
+  sys_jq="$(command -v jq || true)"
+  [[ -d /usr/local/shadowsocksr && -n "${sys_jq}" ]] || return 0
+  if [[ ! -x "${ssr_jq}" ]] || ! "${ssr_jq}" --version >/dev/null 2>&1; then
+    ln -sfn "${sys_jq}" "${ssr_jq}"
+    info "已绑定系统 jq 至 ${ssr_jq} (${sys_jq})"
+  fi
 }
 
 download_original(){
@@ -251,29 +266,25 @@ patch_original(){
   cp -f "${ORIGINAL_SCRIPT}" "${PATCHED_SCRIPT}"
   chmod +x "${PATCHED_SCRIPT}"
   sed -i 's#^PATH=.*#PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin#' "${PATCHED_SCRIPT}"
-  sed -i \
-    -e 's#apt-get install -y python#apt-get install -y python2.7 || true#g' \
-    -e 's#yum install -y python#yum install -y python2 || yum install -y python27 || true#g' \
-    -e 's#apt-get install -y vim unzip cron net-tools#apt-get install -y vim-tiny unzip cron net-tools iptables ca-certificates curl#g' \
-    -e 's#apt-get install -y vim unzip cron#apt-get install -y vim-tiny unzip cron net-tools iptables ca-certificates curl#g' \
-    -e 's#yum install -y vim unzip crond net-tools#yum install -y vim-minimal unzip cronie net-tools iptables-services ca-certificates curl#g' \
-    -e 's#yum install -y vim unzip crond#yum install -y vim-minimal unzip cronie net-tools iptables-services ca-certificates curl#g' \
-    -e "s#python_ver=\"python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
-    -e "s#python_ver=python#python_ver=${SSR_PY2_LINK}#g" \
-    -e "s#python_ver=\"/usr/local/bin/python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
-    -e "s#python_ver=/usr/local/bin/python#python_ver=${SSR_PY2_LINK}#g" \
+  sed -i -E \
+    -e 's#apt-get install -y python([[:space:]]|$)#apt-get install -y python2.7 || true\1#g' \
+    -e 's#yum install -y python([[:space:]]|$)#yum install -y python2 || yum install -y python27 || true\1#g' \
+    -e 's#apt-get install -y vim unzip cron net-tools#apt-get install -y vim-tiny unzip cron net-tools iptables jq ca-certificates curl#g' \
+    -e 's#apt-get install -y vim unzip cron#apt-get install -y vim-tiny unzip cron net-tools iptables jq ca-certificates curl#g' \
+    -e 's#yum install -y vim unzip crond net-tools#yum install -y vim-minimal unzip cronie net-tools iptables-services jq ca-certificates curl#g' \
+    -e 's#yum install -y vim unzip crond#yum install -y vim-minimal unzip cronie net-tools iptables-services jq ca-certificates curl#g' \
+    -e "s#^([[:space:]]*)python_ver=(\"python\"|python|\"/usr/local/bin/python\"|/usr/local/bin/python)([[:space:]]*)\$#\1python_ver=\"${SSR_PY2_LINK}\"\3#g" \
+    -e 's#mv "jq-linux32" "jq"#if command -v jq >/dev/null 2>\&1 \&\& [ "$(uname -m)" != "i386" ] \&\& [ "$(uname -m)" != "i686" ]; then ln -sfn "$(command -v jq)" "jq"; else mv "jq-linux32" "jq"; fi#g' \
     "${PATCHED_SCRIPT}"
 }
 
 patch_service(){
+  ensure_ssr_jq
   [[ -f "${INIT_FILE}" ]] || return 0
   local changed=0
-  if grep -Eq 'python_ver=("python"|python|"/usr/local/bin/python"|/usr/local/bin/python)([[:space:]]|$)' "${INIT_FILE}"; then
-    sed -i \
-      -e "s#python_ver=\"python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
-      -e "s#python_ver=python#python_ver=${SSR_PY2_LINK}#g" \
-      -e "s#python_ver=\"/usr/local/bin/python\"#python_ver=\"${SSR_PY2_LINK}\"#g" \
-      -e "s#python_ver=/usr/local/bin/python#python_ver=${SSR_PY2_LINK}#g" \
+  if grep -Eq '^[[:space:]]*python_ver=("python"|python|"/usr/local/bin/python"|/usr/local/bin/python)[[:space:]]*$' "${INIT_FILE}"; then
+    sed -i -E \
+      "s#^([[:space:]]*)python_ver=(\"python\"|python|\"/usr/local/bin/python\"|/usr/local/bin/python)([[:space:]]*)\$#\1python_ver=\"${SSR_PY2_LINK}\"\3#g" \
       "${INIT_FILE}" || true
     changed=1
   fi
@@ -315,6 +326,33 @@ show_status(){
   fi
 }
 
+uninstall_ssr(){
+  require_root
+  echo -e "\n即将卸载 ShadowsocksR (ssrmu) 并清理："
+  echo "  - ${INIT_FILE} 与 /usr/local/shadowsocksr"
+  echo "  - ${PATCHED_SCRIPT} / ${ORIGINAL_SCRIPT}"
+  echo "  - /etc/systemd/system/ssr-iptables-restore.service"
+  echo "  - 专用 Python2 运行时 (${SSR_PY2_LINK}, ${PY2_PREFIX})"
+  echo "（proxyctl、Hysteria2 与 AnyTLS 会保留）"
+  if [[ "${SSR_UNINSTALL_YES:-0}" != "1" ]]; then
+    read -r -p "确认卸载请输入 YES: " confirm
+    [[ "${confirm}" == "YES" ]] || { echo "已取消。"; return 0; }
+  fi
+  if [[ -x "${INIT_FILE}" ]]; then
+    "${INIT_FILE}" stop >/dev/null 2>&1 || true
+  fi
+  pkill -f 'shadowsocks/server\.py' >/dev/null 2>&1 || true
+  if exists systemctl; then
+    systemctl disable --now ssr-iptables-restore.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/ssr-iptables-restore.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  rm -f "${INIT_FILE}" "${PATCHED_SCRIPT}" "${ORIGINAL_SCRIPT}" "${SSR_PY2_LINK}" "${SERVICE_RELOAD_STAMP}" /etc/ld.so.conf.d/python2.7-local.conf
+  rm -rf /usr/local/shadowsocksr "${PY2_PREFIX}"
+  ldconfig >/dev/null 2>&1 || true
+  info "ShadowsocksR 及隔离 Python2 环境已卸载干净。"
+}
+
 show_help(){
   cat <<EOF
 ssrmu-modern.sh v${VERSION} - ShadowsocksR (Toyo ssrmu.sh) 现代 Linux 兼容启动器
@@ -323,6 +361,7 @@ ssrmu-modern.sh v${VERSION} - ShadowsocksR (Toyo ssrmu.sh) 现代 Linux 兼容�
   ssr                 准备兼容环境并启动经典 ssrmu 交互菜单
   ssr status          查看 SSR 与 Python2 运行状态
   ssr check           仅检查/准备兼容环境，不打开交互菜单
+  ssr uninstall       卸载 SSR 及隔离 Python2（保留 proxyctl / hy2 / anytls）
   ssr --help          显示帮助信息
 
 环境变量:
@@ -342,6 +381,10 @@ main(){
       show_status
       exit 0
       ;;
+    uninstall)
+      uninstall_ssr
+      exit 0
+      ;;
     check)
       require_root
       load_os
@@ -359,12 +402,14 @@ main(){
   require_root
   load_os
   info "ssrmu-modern 兼容启动器 v${VERSION} (OS: ${OS_ID} ${OS_LIKE})"
+  warn "注意：ShadowsocksR 为停止维护的遗留协议，抗主动探测能力较弱，建议新部署优先使用 Hysteria2 或 AnyTLS。"
   install_base_deps
   ensure_python2
   ensure_cron
   install_iptables_restore_unit
   download_original
   patch_original
+  ensure_ssr_jq
 
   service_patch_watch &
   watcher_pid=$!

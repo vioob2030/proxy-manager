@@ -2,6 +2,7 @@
 set -eu
 
 APP_DIR="/opt/proxy-manager"
+SOURCE_ENV="/etc/proxy-manager/source.env"
 PROXYCTL_BIN="/usr/local/bin/proxyctl"
 HY2_BIN="/usr/local/bin/hy2"
 ANYTLS_BIN="/usr/local/bin/anytls"
@@ -27,20 +28,42 @@ install_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
-    apt-get install -y ca-certificates curl wget git unzip python3 openssl iproute2 procps nftables
+    apt-get install -y ca-certificates curl wget git unzip jq python3 openssl iproute2 procps nftables
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y ca-certificates curl wget git unzip python3 openssl iproute procps-ng nftables
+    dnf install -y ca-certificates curl wget git unzip jq python3 openssl iproute procps-ng nftables
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y ca-certificates curl wget git unzip python3 openssl iproute procps-ng nftables
+    yum install -y ca-certificates curl wget git unzip jq python3 openssl iproute procps-ng nftables
   elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache ca-certificates curl wget git unzip python3 openssl iproute2 procps nftables bash
+    apk add --no-cache ca-certificates curl wget git unzip jq python3 openssl iproute2 procps nftables bash
   elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install ca-certificates curl wget git unzip python3 openssl iproute2 procps nftables
+    zypper --non-interactive install ca-certificates curl wget git unzip jq python3 openssl iproute2 procps nftables
   elif command -v pacman >/dev/null 2>&1; then
-    pacman -Sy --noconfirm ca-certificates curl wget git unzip python openssl iproute2 procps-ng nftables
+    pacman -Sy --noconfirm ca-certificates curl wget git unzip jq python openssl iproute2 procps-ng nftables
   else
-    echo "未识别的包管理器，请先安装 curl、wget、git、unzip、python3、openssl、iproute2、nftables。"
+    echo "未识别的包管理器，请先安装 curl、wget、git、unzip、jq、python3、openssl、iproute2、nftables。"
     exit 1
+  fi
+}
+
+persist_source_config() {
+  mkdir -p "$(dirname "$SOURCE_ENV")"
+  chmod 0700 "$(dirname "$SOURCE_ENV")"
+  umask 0177
+  cat > "$SOURCE_ENV" <<EOF
+PROXY_MANAGER_REPO="${REPO_URL}"
+PROXY_MANAGER_BRANCH="${BRANCH}"
+EOF
+  chmod 0600 "$SOURCE_ENV"
+}
+
+validate_staged_tree() {
+  src="$1"
+  python3 -m py_compile "$src/hy2ctl.py"
+  sh -n "$src/install.sh"
+  if command -v bash >/dev/null 2>&1; then
+    for s in hy2.sh proxyctl.sh anytls-manager.sh ssrmu-modern.sh; do
+      bash -n "$src/$s"
+    done
   fi
 }
 
@@ -48,10 +71,12 @@ sync_project() {
   TMP_DIR="$(mktemp -d)"
   trap cleanup EXIT
 
-  echo "正在拉取 proxy-manager 项目 (${REPO_URL})..."
+  echo "正在拉取 proxy-manager 项目 (${REPO_URL} @ ${BRANCH})..."
   if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$TMP_DIR/src" 2>/dev/null; then
     git clone --depth 1 "$REPO_URL" "$TMP_DIR/src"
   fi
+
+  validate_staged_tree "$TMP_DIR/src"
 
   mkdir -p "$APP_DIR"
   install -m 0755 "$TMP_DIR/src/proxyctl.sh" "$APP_DIR/proxyctl.sh"
@@ -61,6 +86,8 @@ sync_project() {
   install -m 0755 "$TMP_DIR/src/ssrmu-modern.sh" "$APP_DIR/ssrmu-modern.sh"
   install -m 0755 "$TMP_DIR/src/install.sh" "$APP_DIR/install.sh"
   install -m 0644 "$TMP_DIR/src/README.md" "$APP_DIR/README.md"
+
+  persist_source_config
 
   ln -sf "$APP_DIR/proxyctl.sh" "$PROXYCTL_BIN"
   ln -sf "$APP_DIR/hy2.sh" "$HY2_BIN"

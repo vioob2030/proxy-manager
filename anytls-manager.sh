@@ -10,7 +10,7 @@ set -Eeuo pipefail
 PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin
 export PATH
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 ANYTLS_REPO="anytls/anytls-go"
 ANYTLS_BIN="/usr/local/bin/anytls-server"
 ANYTLS_DIR="/etc/anytls"
@@ -72,23 +72,66 @@ ensure_deps(){
   fi
 }
 
-latest_release_tag(){
+latest_release_info(){
+  # Outputs "tag|sha256" (sha256 may be empty if API is rate-limited)
+  local arch tag sha=""
+  arch="$(detect_arch)"
   if [[ -n "${ANYTLS_VERSION:-}" ]]; then
-    echo "${ANYTLS_VERSION}"
+    echo "${ANYTLS_VERSION}|"
     return 0
   fi
-  local tag
-  tag="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 \
-    "https://api.github.com/repos/${ANYTLS_REPO}/releases/latest" \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
-  [[ -n "${tag}" ]] || fatal "无法从 GitHub 获取 anytls-go 最新版本号，可通过环境变量 ANYTLS_VERSION=v0.0.13 手动指定。"
-  echo "${tag}"
+
+  local api_out
+  api_out="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/${ANYTLS_REPO}/releases/latest" 2>/dev/null \
+    | python3 - "${arch}" << 'PY' 2>/dev/null || true
+import json, sys
+arch = sys.argv[1]
+d = json.load(sys.stdin)
+tag = d.get("tag_name", "")
+ver = tag.lstrip("v")
+want = f"anytls_{ver}_linux_{arch}.zip"
+sha = ""
+for a in d.get("assets", []):
+    if a.get("name") == want:
+        dig = str(a.get("digest") or "")
+        if dig.startswith("sha256:"):
+            sha = dig.split(":", 1)[1].lower()
+        break
+if tag:
+    print(f"{tag}|{sha}")
+PY
+  )"
+  if [[ -n "${api_out}" ]]; then
+    echo "${api_out}"
+    return 0
+  fi
+
+  # Fallback without GitHub API quota via 302 redirect URL
+  local eff_url
+  eff_url="$(curl -fsSLI --retry 2 --connect-timeout 10 --max-time 20 \
+    -o /dev/null -w '%{url_effective}' \
+    "https://github.com/${ANYTLS_REPO}/releases/latest" 2>/dev/null || true)"
+  tag="${eff_url##*/}"
+  if [[ "${tag}" =~ ^v?[0-9]+\.[0-9]+ ]]; then
+    echo "${tag}|"
+    return 0
+  fi
+  fatal "无法获取 anytls-go 最新版本号，可通过环境变量 ANYTLS_VERSION=v0.0.13 手动指定。"
+}
+
+latest_release_tag(){
+  local info_pair
+  info_pair="$(latest_release_info)"
+  echo "${info_pair%%|*}"
 }
 
 download_and_install_binary(){
   local tag="$1"
+  local expected_sha="${2:-}"
   local ver="${tag#v}"
-  local arch url tmpdir zip_path bin_found
+  local arch url tmpdir zip_path bin_found tmp_bin
   arch="$(detect_arch)"
   url="https://github.com/${ANYTLS_REPO}/releases/download/${tag}/anytls_${ver}_linux_${arch}.zip"
   tmpdir="$(mktemp -d)"
@@ -99,11 +142,21 @@ download_and_install_binary(){
   curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 "${url}" -o "${zip_path}"
   [[ -s "${zip_path}" ]] || fatal "下载的压缩包为空: ${url}"
 
+  if [[ -n "${expected_sha}" ]]; then
+    echo "${expected_sha}  ${zip_path}" | sha256sum -c - >/dev/null \
+      || fatal "anytls-go 安装包 SHA-256 校验失败（期望: ${expected_sha}）！"
+    info "anytls-go 安装包 SHA-256 校验通过。"
+  else
+    warn "未获取到 GitHub Release SHA-256 摘要，已使用官方 HTTPS 下载。"
+  fi
+
   unzip -qo "${zip_path}" -d "${tmpdir}/extract"
   bin_found="$(find "${tmpdir}/extract" -type f -name 'anytls-server' | head -n 1 || true)"
   [[ -n "${bin_found}" && -f "${bin_found}" ]] || fatal "压缩包中未找到 anytls-server 可执行文件。"
 
-  install -m 0755 "${bin_found}" "${ANYTLS_BIN}"
+  tmp_bin="${ANYTLS_BIN}.tmp.$$"
+  install -m 0755 "${bin_found}" "${tmp_bin}"
+  mv -Tf "${tmp_bin}" "${ANYTLS_BIN}"
   mkdir -p "${ANYTLS_DIR}"
   chmod 0700 "${ANYTLS_DIR}"
   printf '%s\n' "${tag}" > "${ANYTLS_VER_FILE}"
@@ -160,6 +213,9 @@ PY
 }
 
 save_env(){
+  if [[ "${PASSWORD:-}" == *'$'* ]]; then
+    warn "密码包含 '$' 字符，建议尽量使用字母数字或普通符号以避免 systemd 参数解析异常。"
+  fi
   mkdir -p "${ANYTLS_DIR}"
   chmod 0700 "${ANYTLS_DIR}"
   python3 - "${ANYTLS_ENV}" \
@@ -212,6 +268,33 @@ open_tcp_firewall(){
   fi
   if exists iptables; then
     iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "${port}" -j ACCEPT || true
+  fi
+  if exists ip6tables; then
+    ip6tables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p tcp --dport "${port}" -j ACCEPT || true
+  fi
+}
+
+close_tcp_firewall(){
+  local port="$1"
+  [[ -n "${port}" ]] || return 0
+  if exists ufw && ufw status 2>/dev/null | head -n 1 | grep -qi active; then
+    ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if exists firewall-cmd && [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
+    firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    return 0
+  fi
+  if exists iptables; then
+    while iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null; do
+      iptables -D INPUT -p tcp --dport "${port}" -j ACCEPT || break
+    done
+  fi
+  if exists ip6tables; then
+    while ip6tables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null; do
+      ip6tables -D INPUT -p tcp --dport "${port}" -j ACCEPT || break
+    done
   fi
 }
 
@@ -303,9 +386,11 @@ install_anytls(){
     warn "检测到 TCP ${input_port} 当前已被其他进程监听，如果启动失败请更换端口。"
   fi
 
-  local tag
-  tag="$(latest_release_tag)"
-  download_and_install_binary "${tag}"
+  local info_pair tag sha
+  info_pair="$(latest_release_info)"
+  tag="${info_pair%%|*}"
+  sha="${info_pair#*|}"
+  download_and_install_binary "${tag}" "${sha}"
 
   LISTEN_ADDR="0.0.0.0:${input_port}"
   LISTEN_PORT="${input_port}"
@@ -335,15 +420,17 @@ update_anytls(){
   require_root
   require_systemd
   ensure_deps
-  local current="未安装" latest
+  local current="未安装" info_pair latest sha
   [[ -f "${ANYTLS_VER_FILE}" ]] && current="$(cat "${ANYTLS_VER_FILE}")"
-  latest="$(latest_release_tag)"
+  info_pair="$(latest_release_info)"
+  latest="${info_pair%%|*}"
+  sha="${info_pair#*|}"
   info "当前版本: ${current} | 官方最新: ${latest}"
   if [[ "${current}" == "${latest}" && -x "${ANYTLS_BIN}" ]]; then
     info "当前已是官方最新版本 ${latest}。"
     return 0
   fi
-  download_and_install_binary "${latest}"
+  download_and_install_binary "${latest}" "${sha}"
   if [[ -f "${ANYTLS_SERVICE}" ]]; then
     systemctl restart anytls-server.service
     info "AnyTLS 内核已更新至 ${latest} 并重启服务。"
@@ -398,30 +485,44 @@ print(f"连接地址 : {host}:{port}")
 print(f"认证密码 : {password}")
 print(f"SNI      : {sni or '(未设置)'}")
 print("TLS 说明 : 官方 anytls-server 内置自签证书，客户端需允许 insecure=1")
+valid_sni = sni if (sni and not is_ip(sni)) else ""
 print("\n[1] 官方标准分享链接 (Shadowrocket / Stash / Loon / v2rayN / anytls-client):")
 print(uri)
 
+mihomo_lines = [
+    f'- name: "{name}"',
+    "  type: anytls",
+    f"  server: {host.strip('[]')}",
+    f"  port: {port}",
+    f'  password: "{password}"',
+]
+if valid_sni:
+    mihomo_lines.append(f"  sni: {valid_sni}")
+mihomo_lines.extend([
+    "  skip-cert-verify: true",
+    "  udp: true",
+    "  idle-session-check-interval: 30",
+    "  idle-session-timeout: 30",
+    "  min-idle-session: 0",
+])
 print("\n[2] Mihomo (Clash.Meta) 节点配置片段:")
-print(f"""- name: "{name}"
-  type: anytls
-  server: {host}
-  port: {port}
-  password: "{password}"
-  sni: {sni or host}
-  skip-cert-verify: true
-  udp: true""")
+print("\n".join(mihomo_lines))
 
+sb_tls = {
+    "enabled": True,
+    "insecure": True,
+}
+if valid_sni:
+    sb_tls["server_name"] = valid_sni
 sb = {
     "type": "anytls",
     "tag": name,
     "server": host.strip("[]"),
     "server_port": int(port),
     "password": password,
-    "tls": {
-        "enabled": True,
-        "server_name": sni if (sni and not is_ip(sni)) else host.strip("[]"),
-        "insecure": True,
-    },
+    "idle_session_check_interval": "30s",
+    "idle_session_timeout": "30s",
+    "tls": sb_tls,
 }
 print("\n[3] sing-box (1.12+) 节点配置片段:")
 print(json.dumps(sb, ensure_ascii=False, indent=2))
@@ -442,6 +543,7 @@ edit_config(){
   read -r -p "节点名称 [${NODE_NAME}]: " new_name
   read -r -p "padding-scheme 路径 [${PADDING_SCHEME_FILE:-默认}，输入 none 清除]: " new_padding
 
+  local old_port="${LISTEN_PORT}"
   LISTEN_PORT="${new_port:-${LISTEN_PORT}}"
   [[ "${LISTEN_PORT}" =~ ^[0-9]+$ ]] && (( LISTEN_PORT >= 1 && LISTEN_PORT <= 65535 )) || fatal "无效端口: ${LISTEN_PORT}"
   LISTEN_ADDR="0.0.0.0:${LISTEN_PORT}"
@@ -457,7 +559,13 @@ edit_config(){
 
   save_env
   write_systemd_unit
+  if [[ -n "${old_port}" && "${old_port}" != "${LISTEN_PORT}" ]]; then
+    close_tcp_firewall "${old_port}"
+  fi
   open_tcp_firewall "${LISTEN_PORT}"
+  if [[ -f /etc/systemd/system/ssr-iptables-restore.service ]] && exists ssr; then
+    ssr check >/dev/null 2>&1 || true
+  fi
   systemctl restart anytls-server.service
   info "配置已更新并重启 anytls-server。"
   show_client_info
@@ -497,6 +605,10 @@ uninstall_anytls(){
   read -r -p "确认卸载请输入 YES: " confirm
   [[ "${confirm}" == "YES" ]] || { echo "已取消。"; return 0; }
 
+  if [[ -f "${ANYTLS_ENV}" ]]; then
+    load_env
+    close_tcp_firewall "${LISTEN_PORT:-}"
+  fi
   if exists systemctl; then
     systemctl disable --now anytls-server.service >/dev/null 2>&1 || true
     rm -f "${ANYTLS_SERVICE}"
