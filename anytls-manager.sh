@@ -437,19 +437,18 @@ update_anytls(){
   fi
 }
 
-show_client_info(){
+render_anytls_info(){
+  local raw="${1:-0}"
   [[ -f "${ANYTLS_ENV}" ]] || fatal "尚未初始化 AnyTLS，请先执行安装。"
   load_env
-  local ver="未知"
-  [[ -f "${ANYTLS_VER_FILE}" ]] && ver="$(cat "${ANYTLS_VER_FILE}")"
 
-  python3 - "${PUBLIC_HOST}" "${LISTEN_PORT}" "${PASSWORD}" "${SNI}" "${NODE_NAME}" "${ver}" << 'PY'
+  python3 - "${PUBLIC_HOST}" "${LISTEN_PORT}" "${PASSWORD}" "${SNI}" "${NODE_NAME:-AnyTLS}" "${raw}" << 'PY'
 import ipaddress
-import json
 import sys
 from urllib.parse import quote
 
-host, port, password, sni, name, ver = sys.argv[1:7]
+host, port, password, sni, name, raw = sys.argv[1:7]
+name = name.strip() or "AnyTLS"
 
 def is_ip(val: str) -> bool:
     try:
@@ -467,7 +466,6 @@ except ValueError:
     pass
 
 # Official URI format per https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md
-# anytls://[auth@]hostname[:port]/?[key=value]&[key=value]...#fragment
 enc_pass = quote(password, safe="")
 enc_name = quote(name, safe="")
 params = []
@@ -478,55 +476,27 @@ params.append("insecure=1")
 query = "&".join(params)
 uri = f"anytls://{enc_pass}@{host_uri}:{port}/?{query}#{enc_name}"
 
-print("\n=== AnyTLS 节点信息（官方 URI 规范）===")
-print(f"内核版本 : {ver} (anytls/anytls-go)")
+if raw == "1":
+    print(uri)
+    sys.exit(0)
+
+uri_display = f"\033[32m{uri}\033[0m" if sys.stdout.isatty() else uri
+print("\n=== AnyTLS 节点信息 ===")
 print(f"监听端口 : {port}/tcp")
 print(f"连接地址 : {host}:{port}")
 print(f"认证密码 : {password}")
-print(f"SNI      : {sni or '(未设置)'}")
-print("TLS 说明 : 官方 anytls-server 内置自签证书，客户端需允许 insecure=1")
-valid_sni = sni if (sni and not is_ip(sni)) else ""
-print("\n[1] 官方标准分享链接 (Shadowrocket / Stash / Loon / v2rayN / anytls-client):")
-print(uri)
-
-mihomo_lines = [
-    f'- name: "{name}"',
-    "  type: anytls",
-    f"  server: {host.strip('[]')}",
-    f"  port: {port}",
-    f'  password: "{password}"',
-]
-if valid_sni:
-    mihomo_lines.append(f"  sni: {valid_sni}")
-mihomo_lines.extend([
-    "  skip-cert-verify: true",
-    "  udp: true",
-    "  idle-session-check-interval: 30",
-    "  idle-session-timeout: 30",
-    "  min-idle-session: 0",
-])
-print("\n[2] Mihomo (Clash.Meta) 节点配置片段:")
-print("\n".join(mihomo_lines))
-
-sb_tls = {
-    "enabled": True,
-    "insecure": True,
-}
-if valid_sni:
-    sb_tls["server_name"] = valid_sni
-sb = {
-    "type": "anytls",
-    "tag": name,
-    "server": host.strip("[]"),
-    "server_port": int(port),
-    "password": password,
-    "idle_session_check_interval": "30s",
-    "idle_session_timeout": "30s",
-    "tls": sb_tls,
-}
-print("\n[3] sing-box (1.12+) 节点配置片段:")
-print(json.dumps(sb, ensure_ascii=False, indent=2))
+print(f"SNI      : {sni if (sni and not is_ip(sni)) else '(已省略)'}")
+print("\nAnyTLS 节点链接:")
+print(uri_display)
 PY
+}
+
+show_uri(){
+  render_anytls_info 1
+}
+
+show_client_info(){
+  render_anytls_info 0
 }
 
 edit_config(){
@@ -627,7 +597,8 @@ anytls-manager.sh v${SCRIPT_VERSION} - 官方 AnyTLS (anytls/anytls-go) 一键�
   anytls              打开 AnyTLS 交互管理菜单
   anytls install      一键安装并初始化官方 anytls-server
   anytls update       更新 anytls-server 至官方最新版
-  anytls info         查看节点官方 URI / Mihomo / sing-box 配置
+  anytls info         查看 AnyTLS 节点链接（URI）
+  anytls uri          仅输出纯 AnyTLS 节点链接
   anytls edit         修改端口、密码、SNI 或 padding-scheme
   anytls status       查看服务状态
   anytls restart      重启 anytls-server 服务
@@ -649,7 +620,7 @@ interactive_menu(){
     echo "-----------------------------------------"
     echo " 1. 安装 / 重新初始化 AnyTLS（官方 anytls-go）"
     echo " 2. 更新 AnyTLS 内核至官方最新版"
-    echo " 3. 查看节点链接与客户端配置（URI / Mihomo / sing-box）"
+    echo " 3. 查看节点链接（URI）"
     echo " 4. 修改端口 / 密码 / SNI / Padding 方案"
     echo " 5. 启动 AnyTLS"
     echo " 6. 停止 AnyTLS"
@@ -683,7 +654,8 @@ main(){
     -h|--help|help) show_help ;;
     install) install_anytls ;;
     update) update_anytls ;;
-    info|config|uri) show_client_info ;;
+    info|config) show_client_info ;;
+    uri) show_uri ;;
     edit) edit_config ;;
     status) show_status ;;
     start) require_root && systemctl start anytls-server.service && info "已启动。" ;;

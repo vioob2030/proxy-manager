@@ -95,6 +95,62 @@ show_overview(){
   fi
 }
 
+print_uri_highlight(){
+  local uri="$1"
+  if [[ -t 1 ]]; then
+    echo -e "${GREEN}${uri}${RESET}"
+  else
+    echo "${uri}"
+  fi
+}
+
+show_all_nodes(){
+  echo -e "\n${BOLD}${CYAN}=== 所有协议节点链接 ===${RESET}"
+
+  echo -e "\n${BOLD}[Hysteria2]${RESET}"
+  if [[ -x /usr/local/bin/hysteria && -x "${HY2_BIN}" ]]; then
+    local hy2_uris
+    hy2_uris="$("${HY2_BIN}" uri 2>/dev/null || true)"
+    if [[ -n "${hy2_uris}" ]]; then
+      while IFS= read -r uri; do
+        [[ -n "${uri}" ]] && print_uri_highlight "${uri}"
+      done <<< "${hy2_uris}"
+    else
+      warn "已安装，暂无可用节点。"
+    fi
+  else
+    warn "未安装"
+  fi
+
+  echo -e "\n${BOLD}[AnyTLS]${RESET}"
+  if [[ -f /etc/anytls/config.env && -x "${ANYTLS_BIN_CMD}" ]]; then
+    local anytls_uri
+    anytls_uri="$("${ANYTLS_BIN_CMD}" uri 2>/dev/null || true)"
+    if [[ -n "${anytls_uri}" ]]; then
+      print_uri_highlight "${anytls_uri}"
+    else
+      warn "读取 AnyTLS 节点链接失败。"
+    fi
+  else
+    warn "未安装"
+  fi
+
+  echo -e "\n${BOLD}[SSR]${RESET}"
+  if [[ -f /usr/local/shadowsocksr/mudb.json && -x "${SSR_BIN}" ]]; then
+    local ssr_uris
+    ssr_uris="$("${SSR_BIN}" uri 2>/dev/null || true)"
+    if [[ -n "${ssr_uris}" ]]; then
+      while IFS= read -r uri; do
+        [[ -n "${uri}" ]] && print_uri_highlight "${uri}"
+      done <<< "${ssr_uris}"
+    else
+      warn "已安装，暂无可用节点。"
+    fi
+  else
+    warn "未安装"
+  fi
+}
+
 coexistence_doctor(){
   echo -e "\n${BOLD}${CYAN}=== 多协议共存健康检查 ===${RESET}"
   local issues=0
@@ -406,27 +462,28 @@ interactive_menu(){
     echo -e " SSR       : $(ssr_status_brief)"
     echo -e " 拥塞控制  : $(bbr_status_brief)"
     echo "-------------------------------------------"
-    echo " 1. Hysteria2 管理（进入 hy2 主菜单）"
-    echo " 2. AnyTLS 管理（官方 anytls-go 一键脚本）"
-    echo " 3. ShadowsocksR 管理（进入 ssrmu 经典菜单）"
+    echo " 1. 一键查看所有协议节点（便于复制）"
     echo "-------------------------------------------"
-    echo " 4. 查看三协议状态总览"
-    echo " 5. 多协议共存健康检查"
-    echo " 6. 更新统一管理脚本"
-    echo " 7. 卸载管理"
-    echo " 8. 一键开启 BBR 与网络调优"
+    echo " 2. Hysteria2 管理"
+    echo " 3. AnyTLS 管理"
+    echo " 4. ShadowsocksR 管理"
+    echo "-------------------------------------------"
+    echo " 5. 健康检查与状态总览"
+    echo " 6. 一键开启 BBR 与网络调优"
+    echo " 7. 更新统一管理脚本"
+    echo " 8. 卸载管理"
     echo " 0. 退出"
     echo "-------------------------------------------"
     read -r -p "请输入选项 [0-8]: " choice || exit 0
     case "${choice}" in
-      1) "${HY2_BIN}" || true ;;
-      2) "${ANYTLS_BIN_CMD}" || true ;;
-      3) "${SSR_BIN}" || true ;;
-      4) show_overview; pause_prompt ;;
-      5) coexistence_doctor; pause_prompt ;;
-      6) "${HY2_BIN}" update-manager || true; pause_prompt ;;
-      7) uninstall_menu ;;
-      8) bbr_tuning_menu || true ;;
+      1) show_all_nodes; pause_prompt ;;
+      2) "${HY2_BIN}" || true ;;
+      3) "${ANYTLS_BIN_CMD}" || true ;;
+      4) "${SSR_BIN}" || true ;;
+      5) show_overview; coexistence_doctor; pause_prompt ;;
+      6) apply_bbr_and_tuning "full" || true; pause_prompt ;;
+      7) "${HY2_BIN}" update-manager || true; pause_prompt ;;
+      8) uninstall_menu ;;
       0) exit 0 ;;
       *) warn "无效选项，请输入 0-8。" ;;
     esac
@@ -439,6 +496,7 @@ proxyctl v${PROXYCTL_VERSION} - Hysteria2 + AnyTLS + ShadowsocksR 统一管理�
 
 用法:
   proxyctl                   打开三协议统一交互主菜单
+  proxyctl nodes             一键查看所有协议节点链接
   proxyctl hy2 [args...]     透传调用 Hysteria2 管理命令（等同 hy2）
   proxyctl anytls [args...]  透传调用 AnyTLS 官方管理命令（等同 anytls）
   proxyctl ssr [args...]     透传调用 SSR 启动器命令（等同 ssr）
@@ -455,6 +513,7 @@ main(){
   case "${1:-}" in
     "") interactive_menu ;;
     -h|--help|help) show_help ;;
+    nodes|uri|links) show_all_nodes ;;
     hy2) shift; exec "${HY2_BIN}" "$@" ;;
     anytls) shift; exec "${ANYTLS_BIN_CMD}" "$@" ;;
     ssr) shift; exec "${SSR_BIN}" "$@" ;;

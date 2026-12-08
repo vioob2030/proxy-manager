@@ -1855,7 +1855,7 @@ def client_uri(row):
         params.append(("mport", f"{hopping[0]}-{hopping[1]}"))
 
     query = urllib.parse.urlencode(params)
-    fragment = urllib.parse.quote(row["username"], safe="")
+    fragment = urllib.parse.quote("Hysteria2", safe="")
     if query:
         return f"hysteria2://{auth}@{host}:{port}/?{query}#{fragment}"
     return f"hysteria2://{auth}@{host}:{port}/#{fragment}"
@@ -1906,10 +1906,8 @@ def print_node_info(row, include_config=True):
         label_width=10,
     )
     print()
-    print("Hysteria2 URI (官方标准):")
+    print("Hysteria2 节点链接:")
     print(hi(client_uri(row)))
-    print()
-    tip("URI 严格遵循官方 Hysteria2 规范（不含非标带宽字段）；若需客户端 YAML 限速配置可使用独立客户端配置。")
     print()
     hr("=")
     print()
@@ -2113,8 +2111,18 @@ def list_users():
 
 
 def show_client_config(username=None, show_user_list=True):
-    if username is None and show_user_list:
-        list_users()
+    init_db()
+    if username is None:
+        with db() as con:
+            rows = con.execute("SELECT * FROM users ORDER BY username").fetchall()
+        if not rows:
+            print("暂无用户，请先添加用户。")
+            return
+        if len(rows) == 1:
+            print_node_info(rows[0])
+            return
+        if show_user_list:
+            list_users()
     username = username or input("请输入要查看的用户名\n(默认: 取消): ").strip()
     if not username:
         print("已取消。")
@@ -2124,6 +2132,14 @@ def show_client_config(username=None, show_user_list=True):
         error("用户不存在。")
         return
     print_node_info(r)
+
+
+def print_client_uris():
+    init_db()
+    with db() as con:
+        rows = con.execute("SELECT * FROM users WHERE enabled=1 ORDER BY username").fetchall()
+    for row in rows:
+        print(client_uri(row))
 
 
 def stats_request(path, method="GET", body=None):
@@ -3023,27 +3039,23 @@ def settings_menu():
             print("请输入大于 0 的数字。")
 
     return menu_loop(
-        "系统设置",
+        "参数设置",
         [
             ("1", "修改公开地址"),
-            ("2", "修改客户端 SNI"),
-            ("3", "修改备份保留数量"),
-            ("4", "修改监听 UDP 端口"),
-            ("5", "设置 UDP 端口跳跃"),
-            ("6", "切换 TLS 模式（自签 / ACME）"),
-            ("7", "切换伪装模式（字符串 / 反代网站）"),
-            ("8", "切换混淆模式（关闭 / Salamander）"),
+            ("2", "修改监听 UDP 端口"),
+            ("3", "设置 UDP 端口跳跃"),
+            ("4", "修改客户端 SNI"),
+            ("5", "切换 TLS 模式（自签 / ACME）"),
+            ("6", "切换混淆模式（关闭 / Salamander）"),
         ],
-        "0-8",
+        "0-6",
         {
             "1": update_public_host,
-            "2": update_client_sni,
-            "3": update_backup_keep,
-            "4": update_listen_port,
-            "5": update_port_hopping,
-            "6": update_tls_mode,
-            "7": update_masquerade_mode,
-            "8": update_obfs_mode,
+            "2": update_listen_port,
+            "3": update_port_hopping,
+            "4": update_client_sni,
+            "5": update_tls_mode,
+            "6": update_obfs_mode,
         },
         before_render=show_settings,
     )
@@ -3081,35 +3093,21 @@ def maintenance_menu():
 
 def user_menu():
     return menu_loop(
-        "你要做什么？",
+        "用户管理",
         [
-            ("1", "添加 用户配置"),
-            ("2", "删除 用户配置"),
-            ("", ""),
-            ("3", "修改 用户密码"),
-            ("4", "修改 设备数限制"),
-            ("5", "修改 下载限速"),
-            ("6", "修改 用户总流量"),
-            ("7", "修改 流量清零周期"),
-            ("8", "修改 用户到期时间"),
-            ("9", "修改 全部配置"),
-            ("", ""),
-            ("10", "启用 / 禁用 用户"),
-            ("12", "查看 用户节点信息"),
+            ("1", "查看用户列表"),
+            ("2", "添加用户"),
+            ("3", "修改用户配置"),
+            ("4", "启用 / 禁用用户"),
+            ("5", "删除用户"),
         ],
-        "0-12",
+        "0-5",
         {
-            "1": add_user,
-            "2": delete_user,
-            "3": modify_user_password,
-            "4": modify_user_devices,
-            "5": modify_user_down_speed,
-            "6": modify_user_traffic_limit,
-            "7": modify_user_reset_cycle,
-            "8": modify_user_expire_at,
-            "9": edit_user,
-            "10": toggle_user,
-            "12": show_client_config,
+            "1": list_users,
+            "2": add_user,
+            "3": edit_user,
+            "4": toggle_user,
+            "5": delete_user,
         },
     )
 
@@ -3204,40 +3202,35 @@ def menu():
             return "exit"
 
     menu_loop(
-        "Hysteria2 多用户一键管理脚本",
+        "Hysteria2 管理面板",
         [
-            ("1", "安装 Hysteria2"),
-            ("2", "更新 Hysteria2 内核"),
-            ("3", "卸载 Hysteria2"),
+            ("1", "查看节点链接（URI）"),
+            ("2", "用户管理"),
+            ("3", "参数设置（端口 / TLS / 混淆）"),
             ("", ""),
-            ("4", "用户管理"),
-            ("5", "显示在线 IP 和地理位置"),
-            ("6", "查看认证历史"),
-            ("7", "清零流量"),
+            ("4", "安装 / 修复 Hysteria2"),
+            ("5", "更新 Hysteria2 内核"),
+            ("6", "卸载 Hysteria2"),
             ("", ""),
-            ("8", "启动 Hysteria2"),
-            ("9", "停止 Hysteria2"),
-            ("10", "重启 Hysteria2"),
-            ("11", "查看服务状态"),
-            ("", ""),
-            ("12", "其他功能"),
-            ("13", "健康检查"),
+            ("7", "启动 Hysteria2"),
+            ("8", "停止 Hysteria2"),
+            ("9", "重启 Hysteria2"),
+            ("10", "查看服务状态"),
+            ("11", "健康检查"),
         ],
-        "0-13",
+        "0-11",
         {
-            "1": install,
-            "2": update_hysteria_core,
-            "3": uninstall_and_exit,
-            "4": user_menu,
-            "5": show_online,
-            "6": show_auth_history,
-            "7": reset_traffic,
-            "8": start_services,
-            "9": stop_services,
-            "10": restart_services,
-            "11": status,
-            "12": tools_menu,
-            "13": doctor,
+            "1": show_client_config,
+            "2": user_menu,
+            "3": settings_menu,
+            "4": install,
+            "5": update_hysteria_core,
+            "6": uninstall_and_exit,
+            "7": start_services,
+            "8": stop_services,
+            "9": restart_services,
+            "10": status,
+            "11": doctor,
         },
         return_label="退出",
         main=True,
@@ -3340,6 +3333,8 @@ def command_registry():
         "edit-user": edit_user,
         "list-users": list_users,
         "client-config": show_client_config,
+        "uri": print_client_uris,
+        "links": print_client_uris,
         "online": show_online,
         "auth-history": show_auth_history,
         "clear-auth-history": clear_auth_history,

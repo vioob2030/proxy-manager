@@ -104,7 +104,7 @@ class Hy2CtlTests(unittest.TestCase):
         self.assertEqual(parsed.scheme, "hysteria2")
         self.assertEqual(parsed.hostname, "198.51.100.10")
         self.assertEqual(parsed.port, 443)
-        self.assertEqual(parsed.fragment, "alice")
+        self.assertEqual(parsed.fragment, "Hysteria2")
         self.assertNotIn("peer", qs)
         self.assertNotIn("upmbps", qs)
         self.assertNotIn("downmbps", qs)
@@ -135,6 +135,19 @@ class Hy2CtlTests(unittest.TestCase):
         qs_acme = urllib.parse.parse_qs(urllib.parse.urlparse(uri_acme).query)
         self.assertNotIn("insecure", qs_acme)
         self.assertEqual(qs_acme.get("sni"), ["hy.example.com"])
+
+        # Single user show_client_config() auto-prints without prompting
+        out_buf = []
+        with mock.patch("builtins.input", side_effect=AssertionError("should not prompt for single user")):
+            with mock.patch("builtins.print", side_effect=lambda *a, **k: out_buf.append(" ".join(str(x) for x in a))):
+                hy2ctl.show_client_config()
+        self.assertTrue(any("#Hysteria2" in line for line in out_buf))
+
+        uri_buf = []
+        with mock.patch("builtins.print", side_effect=lambda *a, **k: uri_buf.append(" ".join(str(x) for x in a))):
+            hy2ctl.print_client_uris()
+        self.assertEqual(len(uri_buf), 1)
+        self.assertTrue(uri_buf[0].endswith("#Hysteria2"))
 
     def test_render_hysteria_config_modes(self):
         cfg_default = hy2ctl.render_hysteria_config()
@@ -280,19 +293,15 @@ class ShellScriptsTests(unittest.TestCase):
                 f's|^ANYTLS_ENV=.*|ANYTLS_ENV=\\"{env_file}\\"|; '
                 f's|^ANYTLS_VER_FILE=.*|ANYTLS_VER_FILE=\\"{ver_file}\\"|" '
                 f'"{script}" > "{tmpdir}/anytls.sh" && '
-                f'bash "{tmpdir}/anytls.sh" info'
+                f'bash "{tmpdir}/anytls.sh" info && echo "---RAW---" && bash "{tmpdir}/anytls.sh" uri'
             )
             res = subprocess.run(["bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-            out = res.stdout
-            self.assertIn("anytls://pass%24word@[2001:db8::2]:8443/?insecure=1#My%20AnyTLS", out)
-            # Mihomo snippet must NOT contain sni: when SNI was IP
-            mihomo_block = out.split("[2] Mihomo")[1].split("[3] sing-box")[0]
-            self.assertNotIn("sni:", mihomo_block)
-            # sing-box JSON must be valid and tls must NOT contain server_name
-            sb_json_text = out.split("节点配置片段:")[2].strip()
-            sb = json.loads(sb_json_text)
-            self.assertEqual(sb["server"], "2001:db8::2")
-            self.assertNotIn("server_name", sb["tls"])
+            info_out, raw_uri = res.stdout.split("---RAW---\n", 1)
+            expected_uri = "anytls://pass%24word@[2001:db8::2]:8443/?insecure=1#My%20AnyTLS"
+            self.assertIn(expected_uri, info_out)
+            self.assertNotIn("Mihomo", info_out)
+            self.assertNotIn("sing-box", info_out)
+            self.assertEqual(raw_uri.strip(), expected_uri)
 
     def test_proxyctl_bbr_tuning_render_and_help(self):
         script = os.path.join(REPO_ROOT, "proxyctl.sh")
@@ -332,6 +341,11 @@ class ShellScriptsTests(unittest.TestCase):
                     'match_add=$(python mujson_mgr.py -a -u "alice" -p 12345)\n'
                     "grep 'python' /dev/null\n"
                     'mv "jq-linux32" "jq"\n'
+                    '\tss_link=" SS    链接 : ${Green_font_prefix}${SSurl}${Font_color_suffix} \\n SS  二维码 : ${Green_font_prefix}${SSQRcode}${Font_color_suffix}"\n'
+                    '\tSSRbase64=$(urlsafe_base64 "${ip}:${port}:${SSRprotocol}:${method}:${SSRobfs}:${SSRPWDbase64}")\n'
+                    '\tSSRurl="ssr://${SSRbase64}"\n'
+                    '\tSSRQRcode="http://doub.pw/qr/qr.php?text=${SSRurl}"\n'
+                    '\tssr_link=" SSR   链接 : ${Red_font_prefix}${SSRurl}${Font_color_suffix} \\n SSR 二维码 : ${Red_font_prefix}${SSRQRcode}${Font_color_suffix} \\n "\n'
                     '\techo -e "\n'
                     ' ${Green_font_prefix}15.${Font_color_suffix} 升级脚本\n'
                     ' "\n'
@@ -361,6 +375,9 @@ class ShellScriptsTests(unittest.TestCase):
             self.assertIn("$(/usr/local/bin/ssrmu-python2 mujson_mgr.py -a", content)
             self.assertIn("grep 'python' /dev/null\n", content)
             self.assertIn('command -v jq', content)
+            self.assertNotIn("SS  二维码", content)
+            self.assertNotIn("SSR 二维码", content)
+            self.assertIn('SSRremark=$(urlsafe_base64 "SSR")', content)
             self.assertIn("0.${Font_color_suffix} 返回 / 退出", content)
             self.assertIn("请输入数字 [0-15]：", content)
             self.assertIn("请输入正确的数字 [0-15]", content)
@@ -497,6 +514,77 @@ class ShellScriptsTests(unittest.TestCase):
             # 99 skips pause -> 1 runs uninstall and consumes trailing \n in pause_prompt -> 0 returns cleanly
             self.assertEqual(combined.count("无效选项，请输入 0-5。"), 1)
             self.assertEqual(combined.count("=== 卸载管理 ==="), 3)
+
+    def test_ssr_uri_and_proxyctl_show_all_nodes(self):
+        import base64
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mudb = os.path.join(tmpdir, "mudb.json")
+            apiconf = os.path.join(tmpdir, "userapiconfig.py")
+            with open(mudb, "w", encoding="utf-8") as f:
+                json.dump([
+                    {
+                        "enable": 1,
+                        "port": 23333,
+                        "protocol": "auth_aes128_md5_compatible",
+                        "method": "aes-256-ctr",
+                        "obfs": "tls1.2_ticket_auth_compatible",
+                        "passwd": "secret",
+                    }
+                ], f)
+            with open(apiconf, "w", encoding="utf-8") as f:
+                f.write("SERVER_PUB_ADDR = '198.51.100.22'\n")
+
+            ssr_script = os.path.join(REPO_ROOT, "ssrmu-modern.sh")
+            res_ssr = subprocess.run(
+                ["bash", ssr_script, "uri"],
+                env={**os.environ, "SSR_MUDB_FILE": mudb, "SSR_API_CONF": apiconf},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            ssr_uri = res_ssr.stdout.strip()
+            self.assertTrue(ssr_uri.startswith("ssr://"))
+            payload_b64 = ssr_uri[len("ssr://"):]
+            payload_b64 += "=" * (-len(payload_b64) % 4)
+            decoded = base64.urlsafe_b64decode(payload_b64).decode("utf-8")
+            self.assertIn("198.51.100.22:23333:auth_aes128_md5:aes-256-ctr:tls1.2_ticket_auth:", decoded)
+            self.assertIn("remarks=U1NS", decoded)
+
+            proxyctl_script = os.path.join(REPO_ROOT, "proxyctl.sh")
+            fake_hy2 = os.path.join(tmpdir, "hy2")
+            fake_anytls = os.path.join(tmpdir, "anytls")
+            fake_ssr = os.path.join(tmpdir, "ssr")
+            with open(fake_hy2, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho 'hysteria2://u:p@1.2.3.4:443/?insecure=1#Hysteria2'\n")
+            with open(fake_anytls, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho 'anytls://pw@1.2.3.4:8443/?insecure=1#AnyTLS'\n")
+            with open(fake_ssr, "w", encoding="utf-8") as f:
+                f.write(f"#!/bin/sh\necho '{ssr_uri}'\n")
+            for p in (fake_hy2, fake_anytls, fake_ssr):
+                os.chmod(p, 0o755)
+
+            # Test proxyctl --help includes proxyctl nodes
+            res_help = subprocess.run(["bash", proxyctl_script, "--help"], stdout=subprocess.PIPE, text=True, check=True)
+            self.assertIn("proxyctl nodes", res_help.stdout)
+            # Test show_all_nodes formatting cleanly when paths substituted
+            cmd_nodes = (
+                f'sed -e \'$d\' -e "s|/usr/local/bin/hysteria|{fake_hy2}|g" '
+                f'-e "s|/etc/anytls/config.env|{apiconf}|g" '
+                f'-e "s|/usr/local/shadowsocksr/mudb.json|{mudb}|g" '
+                f'"{proxyctl_script}" > "{tmpdir}/proxyctl_nodes.sh" && '
+                f'source "{tmpdir}/proxyctl_nodes.sh" && '
+                f'HY2_BIN="{fake_hy2}" ANYTLS_BIN_CMD="{fake_anytls}" SSR_BIN="{fake_ssr}" && '
+                f'show_all_nodes'
+            )
+            res_nodes = subprocess.run(["bash", "-c", cmd_nodes], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            self.assertIn("[Hysteria2]", res_nodes.stdout)
+            self.assertIn("hysteria2://u:p@1.2.3.4:443/?insecure=1#Hysteria2", res_nodes.stdout)
+            self.assertIn("[AnyTLS]", res_nodes.stdout)
+            self.assertIn("anytls://pw@1.2.3.4:8443/?insecure=1#AnyTLS", res_nodes.stdout)
+            self.assertIn("[SSR]", res_nodes.stdout)
+            self.assertIn(ssr_uri, res_nodes.stdout)
 
 
 if __name__ == "__main__":

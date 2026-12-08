@@ -21,6 +21,8 @@ PY2_PREFIX="${PY2_PREFIX:-/opt/python2.7}"
 PY2_BIN="${PY2_PREFIX}/bin/python2.7"
 SSR_PY2_LINK="/usr/local/bin/ssrmu-python2"
 INIT_FILE="/etc/init.d/ssrmu"
+SSR_MUDB_FILE="${SSR_MUDB_FILE:-/usr/local/shadowsocksr/mudb.json}"
+SSR_API_CONF="${SSR_API_CONF:-/usr/local/shadowsocksr/userapiconfig.py}"
 SERVICE_RELOAD_STAMP="/run/ssrmu2-service-reloaded"
 INSECURE_DOWNLOAD="${SSR_INSECURE_DOWNLOAD:-0}"
 
@@ -298,6 +300,7 @@ patch_original(){
 
   if exists python3; then
     python3 - "${PATCHED_SCRIPT}" <<'PY'
+import re
 import sys
 
 path = sys.argv[1]
@@ -349,6 +352,38 @@ text = text.replace(
     '—— 说明：该功能适合于SSR服务端经常进程结束，启动该功能后会每分钟检测一次，当进程不存在则自动启动SSR服务端。\n  ${Green_font_prefix} 0.${Font_color_suffix} 返回 SSR 主菜单"',
 )
 
+# 3. Remove obsolete QR code links, highlight SSR URI, and force node remark to "SSR"
+text = re.sub(
+    r'ss_link=" SS\s+链接 : \$\{Green_font_prefix\}\$\{SSurl\}\$\{Font_color_suffix\}\s*\\n SS\s+二维码 : .*?"',
+    'ss_link=" SS    链接 : ${Green_font_prefix}${SSurl}#SS${Font_color_suffix}"',
+    text,
+)
+old_ssr_block = (
+    'SSRbase64=$(urlsafe_base64 "${ip}:${port}:${SSRprotocol}:${method}:${SSRobfs}:${SSRPWDbase64}")\n'
+    '\tSSRurl="ssr://${SSRbase64}"\n'
+    '\tSSRQRcode="http://doub.pw/qr/qr.php?text=${SSRurl}"\n'
+    '\tssr_link=" SSR   链接 : ${Red_font_prefix}${SSRurl}${Font_color_suffix} \\n SSR 二维码 : ${Red_font_prefix}${SSRQRcode}${Font_color_suffix} \\n "'
+)
+new_ssr_block = (
+    'SSRremark=$(urlsafe_base64 "SSR")\n'
+    '\tSSRbase64=$(urlsafe_base64 "${ip}:${port}:${SSRprotocol}:${method}:${SSRobfs}:${SSRPWDbase64}/?remarks=${SSRremark}")\n'
+    '\tSSRurl="ssr://${SSRbase64}"\n'
+    '\tssr_link=" SSR   链接 : ${Green_font_prefix}${SSRurl}${Font_color_suffix} \\n "'
+)
+if old_ssr_block in text:
+    text = text.replace(old_ssr_block, new_ssr_block)
+else:
+    text = text.replace(
+        'SSRbase64=$(urlsafe_base64 "${ip}:${port}:${SSRprotocol}:${method}:${SSRobfs}:${SSRPWDbase64}")',
+        'SSRremark=$(urlsafe_base64 "SSR")\n\tSSRbase64=$(urlsafe_base64 "${ip}:${port}:${SSRprotocol}:${method}:${SSRobfs}:${SSRPWDbase64}/?remarks=${SSRremark}")',
+    )
+    text = re.sub(
+        r'ssr_link=" SSR\s+链接 : \$\{(?:Red|Green)_font_prefix\}\$\{SSRurl\}\$\{Font_color_suffix\}\s*\\n SSR\s+二维码 : .*?"',
+        'ssr_link=" SSR   链接 : ${Green_font_prefix}${SSRurl}${Font_color_suffix} \\n "',
+        text,
+    )
+text = text.replace(' 在浏览器中，打开二维码链接，就可以看到二维码图片。\n', '')
+
 with open(path, "w", encoding="utf-8", newline="\n") as f:
     f.write(text)
 PY
@@ -379,6 +414,57 @@ service_patch_watch(){
     patch_service
     sleep 3
   done
+}
+
+show_ssr_uris(){
+  [[ -f "${SSR_MUDB_FILE}" ]] || return 1
+  exists python3 || return 1
+  python3 - "${SSR_MUDB_FILE}" "${SSR_API_CONF}" << 'PY'
+import base64
+import json
+import re
+import sys
+
+mudb_path, api_conf_path = sys.argv[1:3]
+with open(mudb_path, "r", encoding="utf-8") as f:
+    rows = json.load(f)
+
+ip = ""
+try:
+    with open(api_conf_path, "r", encoding="utf-8") as f:
+        m = re.search(r"SERVER_PUB_ADDR\s*=\s*['\"]([^'\"]*)['\"]", f.read())
+        if m:
+            ip = m.group(1).strip()
+except FileNotFoundError:
+    pass
+
+if not ip or ip in ("0.0.0.0", "127.0.0.1"):
+    import urllib.request
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+        try:
+            with urllib.request.urlopen(url, timeout=4) as r:
+                val = r.read().decode().strip()
+                if val:
+                    ip = val
+                    break
+        except Exception:
+            pass
+
+def b64(s: str) -> str:
+    return base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+remark_b64 = b64("SSR")
+for row in rows:
+    if row.get("enable", 1) == 0:
+        continue
+    port = row["port"]
+    protocol = str(row.get("protocol", "origin")).replace("_compatible", "")
+    method = row.get("method", "aes-256-cfb")
+    obfs = str(row.get("obfs", "plain")).replace("_compatible", "")
+    pwd_b64 = b64(str(row.get("passwd", "")))
+    payload = f"{ip}:{port}:{protocol}:{method}:{obfs}:{pwd_b64}/?remarks={remark_b64}"
+    print(f"ssr://{b64(payload)}")
+PY
 }
 
 show_status(){
@@ -437,6 +523,7 @@ ssrmu-modern.sh v${SCRIPT_VERSION} - ShadowsocksR (Toyo ssrmu.sh) 现代 Linux �
 
 用法:
   ssr                 准备兼容环境并启动经典 ssrmu 交互菜单
+  ssr uri             输出所有已启用 SSR 节点链接
   ssr status          查看 SSR 与 Python2 运行状态
   ssr check           仅检查/准备兼容环境，不打开交互菜单
   ssr uninstall       卸载 SSR 及隔离 Python2（保留 proxyctl / hy2 / anytls）
@@ -458,6 +545,10 @@ main(){
     status)
       show_status
       exit 0
+      ;;
+    uri|links)
+      show_ssr_uris
+      exit $?
       ;;
     uninstall)
       uninstall_ssr
