@@ -174,6 +174,7 @@ KEY_VALUE_LABELS = {
     "端口",
     "协议",
     "认证",
+    "密码",
     "TLS",
     "SNI",
     "设备限制",
@@ -954,6 +955,7 @@ Requires=hy2-auth.service
 
 [Service]
 Type=simple
+ExecStartPre=+/usr/bin/python3 {APP_DIR}/hy2ctl.py sync-firewall
 ExecStart={HYSTERIA_BIN} server -c {CONFIG_PATH}
 Restart=always
 RestartSec=2s
@@ -1058,6 +1060,14 @@ def sync_port_hopping_rules():
             f"-m comment --comment hy2_hopping -j REDIRECT --to-ports {port}",
             check=False,
         )
+
+
+def sync_firewall():
+    require_root()
+    ensure_dirs()
+    init_db()
+    open_firewall()
+    sync_port_hopping_rules()
 
 
 def default_iface():
@@ -1493,6 +1503,10 @@ def update_manager_script():
         run(f"ln -sf {q_app}/hy2.sh /usr/local/bin/hy2", check=False)
         if os.path.exists(HYSTERIA_BIN):
             run("/usr/local/bin/hy2 sync-config")
+        if os.path.exists("/etc/anytls/config.env") and os.path.exists("/usr/local/bin/anytls"):
+            run("/usr/local/bin/anytls sync-unit", check=False)
+        if os.path.exists("/root/ssrmu-origin.sh") and os.path.exists("/usr/local/bin/ssr"):
+            run("/usr/local/bin/ssr check", check=False)
         else:
             tip("当前未安装 Hysteria2 内核，已跳过 Hysteria2 配置同步。")
     except BaseException:
@@ -1600,6 +1614,17 @@ def validate_password(password):
         raise SystemExit("密码不能为空，且不能包含空白字符。")
     if len(password) > 128:
         raise SystemExit("密码过长，请控制在 128 个字符以内。")
+    return password
+
+
+def ensure_unique_password(password, exclude_username=None):
+    with db() as con:
+        if exclude_username:
+            row = con.execute("SELECT username FROM users WHERE password=? AND username!=?", (password, exclude_username)).fetchone()
+        else:
+            row = con.execute("SELECT username FROM users WHERE password=?", (password,)).fetchone()
+    if row:
+        raise SystemExit(f"该密码已被用户 [{row['username']}] 使用，请使用唯一密码。")
     return password
 
 
@@ -1716,6 +1741,7 @@ def prompt_user_fields(existing=None):
     if not password:
         password = existing.get("password") or secrets.token_urlsafe(12)
     password = validate_password(password)
+    ensure_unique_password(password, exclude_username=username)
     print_config_confirm("密码", password)
     max_devices = input(f"请输入要设置的用户 设备数限制\n(默认: {existing.get('max_devices', 0)}，0 为无限制): ").strip()
     max_devices = parse_non_negative_int(max_devices, "设备数限制") if max_devices else int(existing.get("max_devices", 0))
@@ -1785,6 +1811,14 @@ def get_user(username):
     return row
 
 
+def get_user_by_password(password):
+    with db() as con:
+        rows = con.execute("SELECT * FROM users WHERE password=?", (password,)).fetchall()
+    if len(rows) > 1:
+        log("duplicate password detected across users; matching first enabled/created user", "WARN")
+    return rows[0] if rows else None
+
+
 def client_config_text(row):
     host = format_host_for_uri(setting("public_host", public_host_default()))
     port = listen_port()
@@ -1795,7 +1829,7 @@ def client_config_text(row):
     server_addr = f"{host}:{port}" if not hopping else f"{host}:{port},{hopping[0]}-{hopping[1]}"
     lines = [
         f"server: {server_addr}",
-        f"auth: {row['username']}:{row['password']}",
+        f"auth: {row['password']}",
     ]
     if sni and not is_ip_literal(sni):
         lines.extend(["tls:", f"  sni: {sni}"])
@@ -1838,7 +1872,7 @@ def client_uri(row):
     tls_mode = setting("tls_mode", "self_signed")
     acme_domain = setting("acme_domain", "").strip()
     sni = acme_domain if (tls_mode == "acme" and acme_domain) else setting("client_sni", "www.bing.com")
-    auth = urllib.parse.quote(f"{row['username']}:{row['password']}", safe=":")
+    auth = urllib.parse.quote(row["password"], safe="")
 
     params = []
     if sni and not is_ip_literal(sni):
@@ -1883,7 +1917,7 @@ def print_node_info(row, include_config=True):
             ("IP", host),
             ("端口", port_text),
             ("协议", "Hysteria2"),
-            ("认证", row["username"] + ":" + row["password"]),
+            ("密码", row["password"]),
             ("TLS", tls_text),
             ("SNI", sni if (sni and not is_ip_literal(sni)) else "(已省略)"),
             ("混淆", obfs_text),
@@ -1964,6 +1998,7 @@ def modify_user_password():
         return
     password = input("请输入要设置的用户 密码\n(默认: 随机生成): ").strip() or secrets.token_urlsafe(12)
     password = validate_password(password)
+    ensure_unique_password(password, exclude_username=username)
     print_config_confirm("密码", password)
     update_user_field(username, "password", password, "密码")
 
@@ -2395,14 +2430,19 @@ class AuthHandler(http.server.BaseHTTPRequestHandler):
         auth = str(payload.get("auth", ""))
         addr = str(payload.get("addr", ""))
         tx = int(payload.get("tx") or 0)
-        if ":" not in auth:
+        if not auth:
             deny("bad auth")
             return
-        username, password = auth.split(":", 1)
-        row = get_user(username)
-        if not row or password != row["password"]:
+        row = get_user_by_password(auth)
+        if not row and ":" in auth:
+            legacy_user, legacy_pw = auth.split(":", 1)
+            candidate = get_user(legacy_user)
+            if candidate and legacy_pw == candidate["password"]:
+                row = candidate
+        if not row:
             deny("invalid user")
             return
+        username = row["username"]
         if not row["enabled"]:
             deny("disabled")
             return
@@ -3325,6 +3365,7 @@ def command_registry():
         "install": install,
         "preflight": install_preflight,
         "sync-config": sync_config,
+        "sync-firewall": sync_firewall,
         "repair-install": repair_installation,
         "update-manager": update_manager_script,
         "update-core": update_hysteria_core,

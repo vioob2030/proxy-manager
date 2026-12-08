@@ -121,7 +121,9 @@ class Hy2CtlTests(unittest.TestCase):
         hy2ctl.set_setting("obfs_password", "obfs-pw")
         hy2ctl.set_setting("port_hopping", "20000-40000")
         uri6 = hy2ctl.client_uri(row)
-        self.assertTrue(uri6.startswith("hysteria2://alice:secret%21%40%23@[2001:db8::1]:8443/?"))
+        self.assertTrue(uri6.startswith("hysteria2://secret%21%40%23@[2001:db8::1]:8443/?"))
+        self.assertNotIn("alice", uri6)
+        self.assertIn("auth: secret!@#\n", hy2ctl.client_config_text(row))
         qs6 = urllib.parse.parse_qs(urllib.parse.urlparse(uri6).query)
         self.assertNotIn("sni", qs6)
         self.assertEqual(qs6.get("obfs"), ["salamander"])
@@ -240,14 +242,25 @@ class Hy2CtlTests(unittest.TestCase):
                 return resp.status, data
 
             with mock.patch.object(hy2ctl, "stats_get", return_value={"alice": 0}):
+                # Pure password auth (primary mode without username)
+                code, data = post(json.dumps({"auth": "pw1", "addr": "1.2.3.4:5555", "tx": 0}).encode())
+                self.assertEqual((code, data), (200, {"ok": True, "id": "alice"}))
+
+                # Legacy username:password compatibility
                 code, data = post(json.dumps({"auth": "alice:pw1", "addr": "1.2.3.4:5555", "tx": 0}).encode())
                 self.assertEqual((code, data), (200, {"ok": True, "id": "alice"}))
+
+                code, data = post(json.dumps({"auth": "wrong", "addr": "1.2.3.4:5555", "tx": 0}).encode())
+                self.assertEqual(data, {"ok": False, "msg": "invalid user"})
 
                 code, data = post(json.dumps({"auth": "alice:wrong", "addr": "1.2.3.4:5555", "tx": 0}).encode())
                 self.assertEqual(data, {"ok": False, "msg": "invalid user"})
 
+            with self.assertRaises(SystemExit):
+                hy2ctl.ensure_unique_password("pw1", exclude_username="bob")
+
             with mock.patch.object(hy2ctl, "stats_get", return_value={"alice": 1}):
-                code, data = post(json.dumps({"auth": "alice:pw1", "addr": "5.6.7.8:5555", "tx": 0}).encode())
+                code, data = post(json.dumps({"auth": "pw1", "addr": "5.6.7.8:5555", "tx": 0}).encode())
                 self.assertEqual(data, {"ok": False, "msg": "device limit"})
 
             # Negative Content-Length check
@@ -514,6 +527,29 @@ class ShellScriptsTests(unittest.TestCase):
             # 99 skips pause -> 1 runs uninstall and consumes trailing \n in pause_prompt -> 0 returns cleanly
             self.assertEqual(combined.count("无效选项，请输入 0-5。"), 1)
             self.assertEqual(combined.count("=== 卸载管理 ==="), 3)
+
+    def test_anytls_binary_backup_rotation(self):
+        script = os.path.join(REPO_ROOT, "anytls-manager.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_bin = os.path.join(tmpdir, "anytls-server")
+            with open(fake_bin, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho ok\n")
+            os.chmod(fake_bin, 0o755)
+            bdir = os.path.join(tmpdir, "backups")
+            os.makedirs(bdir)
+            for idx in range(1, 5):
+                bak = os.path.join(bdir, f"anytls-server.2026120{idx}-000000.bak")
+                with open(bak, "w", encoding="utf-8") as f:
+                    f.write("old")
+                os.utime(bak, (1700000000 + idx * 10, 1700000000 + idx * 10))
+            cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/anytls_lib.sh" && '
+                f'source "{tmpdir}/anytls_lib.sh" && '
+                f'ANYTLS_DIR="{tmpdir}" ANYTLS_BIN="{fake_bin}" backup_anytls_binary'
+            )
+            res = subprocess.run(["bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            self.assertTrue(os.path.exists(res.stdout.strip()))
+            self.assertEqual(len(os.listdir(bdir)), 3)
 
     def test_ssr_uri_and_proxyctl_show_all_nodes(self):
         import base64

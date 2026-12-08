@@ -127,6 +127,18 @@ latest_release_tag(){
   echo "${info_pair%%|*}"
 }
 
+backup_anytls_binary(){
+  [[ -x "${ANYTLS_BIN}" ]] || return 0
+  local bdir="${ANYTLS_DIR}/backups"
+  local bak_file="${bdir}/anytls-server.$(date -u +%Y%m%d-%H%M%S).bak"
+  mkdir -p "${bdir}"
+  chmod 0700 "${ANYTLS_DIR}" "${bdir}"
+  install -m 0755 "${ANYTLS_BIN}" "${bak_file}"
+  # Keep recent 3 backups
+  ls -1t "${bdir}"/anytls-server.*.bak 2>/dev/null | tail -n +4 | xargs -r rm -f
+  echo "${bak_file}"
+}
+
 download_and_install_binary(){
   local tag="$1"
   local expected_sha="${2:-}"
@@ -167,6 +179,13 @@ detect_public_ip(){
   local ip
   for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
     ip="$(curl -fsS4 --connect-timeout 4 --max-time 6 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "${ip}" ]]; then
+      echo "${ip}"
+      return 0
+    fi
+  done
+  for url in "https://api64.ipify.org" "https://ifconfig.me/ip" "https://ipv6.icanhazip.com"; do
+    ip="$(curl -fsS6 --connect-timeout 4 --max-time 6 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ -n "${ip}" ]]; then
       echo "${ip}"
       return 0
@@ -310,12 +329,15 @@ write_systemd_unit(){
 Description=AnyTLS Official Reference Server (anytls-go)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 EnvironmentFile=${ANYTLS_ENV}
+ExecStartPre=+/usr/local/bin/anytls firewall
 ExecStart=${exec_cmd}
-Restart=on-failure
+Restart=always
 RestartSec=3s
 LimitNOFILE=65535
 NoNewPrivileges=true
@@ -331,6 +353,20 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable anytls-server.service >/dev/null 2>&1 || true
+}
+
+sync_firewall(){
+  require_root
+  [[ -f "${ANYTLS_ENV}" ]] || return 0
+  load_env
+  [[ -n "${LISTEN_PORT:-}" ]] && open_tcp_firewall "${LISTEN_PORT}"
+}
+
+sync_unit(){
+  require_root
+  require_systemd
+  [[ -f "${ANYTLS_ENV}" ]] || return 0
+  write_systemd_unit
 }
 
 check_port_available(){
@@ -416,11 +452,26 @@ install_anytls(){
   fi
 }
 
+verify_anytls_listening(){
+  load_env
+  local i=0
+  while (( i < 10 )); do
+    if systemctl is-active --quiet anytls-server.service; then
+      if ! exists ss || ss -H -ltn "sport = :${LISTEN_PORT}" 2>/dev/null | grep -q .; then
+        return 0
+      fi
+    fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+  return 1
+}
+
 update_anytls(){
   require_root
   require_systemd
   ensure_deps
-  local current="未安装" info_pair latest sha
+  local current="未安装" info_pair latest sha bak_path=""
   [[ -f "${ANYTLS_VER_FILE}" ]] && current="$(cat "${ANYTLS_VER_FILE}")"
   info_pair="$(latest_release_info)"
   latest="${info_pair%%|*}"
@@ -430,10 +481,20 @@ update_anytls(){
     info "当前已是官方最新版本 ${latest}。"
     return 0
   fi
+  bak_path="$(backup_anytls_binary || true)"
   download_and_install_binary "${latest}" "${sha}"
   if [[ -f "${ANYTLS_SERVICE}" ]]; then
-    systemctl restart anytls-server.service
-    info "AnyTLS 内核已更新至 ${latest} 并重启服务。"
+    write_systemd_unit
+    if ! systemctl restart anytls-server.service || ! verify_anytls_listening; then
+      err "AnyTLS 内核 ${latest} 启动或监听异常，正在自动回滚..."
+      if [[ -n "${bak_path}" && -f "${bak_path}" ]]; then
+        install -m 0755 "${bak_path}" "${ANYTLS_BIN}"
+        printf '%s\n' "${current}" > "${ANYTLS_VER_FILE}"
+        systemctl restart anytls-server.service || true
+      fi
+      fatal "已自动回滚至 ${current}，请检查兼容性或服务日志 (journalctl -u anytls-server.service)。"
+    fi
+    info "AnyTLS 内核已更新至 ${latest}，服务重启与端口校验通过。"
   fi
 }
 
@@ -657,6 +718,8 @@ main(){
     info|config) show_client_info ;;
     uri) show_uri ;;
     edit) edit_config ;;
+    firewall) sync_firewall ;;
+    sync-unit) sync_unit ;;
     status) show_status ;;
     start) require_root && systemctl start anytls-server.service && info "已启动。" ;;
     stop) require_root && systemctl stop anytls-server.service && info "已停止。" ;;

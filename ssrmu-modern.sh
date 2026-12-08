@@ -21,6 +21,7 @@ PY2_PREFIX="${PY2_PREFIX:-/opt/python2.7}"
 PY2_BIN="${PY2_PREFIX}/bin/python2.7"
 SSR_PY2_LINK="/usr/local/bin/ssrmu-python2"
 INIT_FILE="/etc/init.d/ssrmu"
+SSR_SYSTEMD_UNIT="${SSR_SYSTEMD_UNIT:-/etc/systemd/system/ssrmu.service}"
 SSR_MUDB_FILE="${SSR_MUDB_FILE:-/usr/local/shadowsocksr/mudb.json}"
 SSR_API_CONF="${SSR_API_CONF:-/usr/local/shadowsocksr/userapiconfig.py}"
 SERVICE_RELOAD_STAMP="/run/ssrmu2-service-reloaded"
@@ -383,6 +384,10 @@ else:
         text,
     )
 text = text.replace(' 在浏览器中，打开二维码链接，就可以看到二维码图片。\n', '')
+text = text.replace(
+    'update-rc.d -f ssrmu remove',
+    'systemctl disable --now ssrmu.service >/dev/null 2>&1 || true; rm -f /etc/systemd/system/ssrmu.service; update-rc.d -f ssrmu remove >/dev/null 2>&1 || true',
+)
 
 with open(path, "w", encoding="utf-8", newline="\n") as f:
     f.write(text)
@@ -390,9 +395,139 @@ PY
   fi
 }
 
+sync_ssr_firewall(){
+  [[ -f "${SSR_MUDB_FILE}" ]] || return 0
+  exists python3 || return 0
+  local ports port
+  ports="$(python3 - "${SSR_MUDB_FILE}" << 'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        rows = json.load(f)
+except Exception:
+    rows = []
+seen = set()
+for r in rows:
+    if r.get("enable", 1) == 0:
+        continue
+    p = r.get("port")
+    if isinstance(p, int) and 1 <= p <= 65535 and p not in seen:
+        seen.add(p)
+        print(p)
+PY
+)"
+  [[ -n "${ports}" ]] || return 0
+  for port in ${ports}; do
+    if exists ufw && ufw status 2>/dev/null | head -n 1 | grep -qi active; then
+      ufw allow "${port}/tcp" >/dev/null 2>&1 || true
+      ufw allow "${port}/udp" >/dev/null 2>&1 || true
+      continue
+    fi
+    if exists firewall-cmd && [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
+      firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || true
+      firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1 || true
+      continue
+    fi
+    for fw in iptables ip6tables; do
+      exists "${fw}" || continue
+      "${fw}" -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || "${fw}" -I INPUT -p tcp --dport "${port}" -j ACCEPT || true
+      "${fw}" -C INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || "${fw}" -I INPUT -p udp --dport "${port}" -j ACCEPT || true
+    done
+  done
+  if exists firewall-cmd && [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+}
+
+ensure_ssr_systemd_unit(){
+  exists systemctl && [[ -d /run/systemd/system ]] || return 0
+  [[ -f /usr/local/shadowsocksr/server.py && -x "${SSR_PY2_LINK}" ]] || return 0
+
+  local tmp_unit unit_existed=0 unit_changed=0
+  [[ -f "${SSR_SYSTEMD_UNIT}" ]] && unit_existed=1
+  tmp_unit="$(mktemp)"
+  cat > "${tmp_unit}" <<EOF
+[Unit]
+Description=ShadowsocksR Server (ssrmu-modern supervised)
+After=network-online.target ssr-iptables-restore.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/local/shadowsocksr
+ExecStartPre=+/usr/local/bin/ssr firewall
+ExecStart=${SSR_PY2_LINK} /usr/local/shadowsocksr/server.py a
+Restart=always
+RestartSec=3s
+LimitNOFILE=65535
+StandardOutput=append:/usr/local/shadowsocksr/ssserver.log
+StandardError=append:/usr/local/shadowsocksr/ssserver.log
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if [[ "${unit_existed}" -eq 0 ]] || ! cmp -s "${tmp_unit}" "${SSR_SYSTEMD_UNIT}"; then
+    install -m 0644 "${tmp_unit}" "${SSR_SYSTEMD_UNIT}"
+    unit_changed=1
+  fi
+  rm -f "${tmp_unit}"
+
+  if [[ "${unit_changed}" -eq 1 ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable ssrmu.service >/dev/null 2>&1 || true
+  fi
+
+  # One-time adoption of legacy SysV nohup server.py into systemd supervision
+  if pgrep -f '/usr/local/shadowsocksr/server\.py' >/dev/null 2>&1 && ! systemctl is-active --quiet ssrmu.service; then
+    pkill -f '/usr/local/shadowsocksr/server\.py' >/dev/null 2>&1 || true
+    sleep 1
+    systemctl start ssrmu.service >/dev/null 2>&1 || true
+    info "已将 ShadowsocksR 服务纳入 systemd 守护（ssrmu.service，支持崩溃自动重启）。"
+  fi
+
+  # Wrap /etc/init.d/ssrmu so classic ssrmu.sh start/stop/restart routes cleanly through systemd
+  if [[ -f "${INIT_FILE}" ]] && ! grep -q 'ssrmu-modern-systemd-wrapper' "${INIT_FILE}"; then
+    cat > "${INIT_FILE}" <<'EOF'
+#!/bin/bash
+# ssrmu-modern-systemd-wrapper
+### BEGIN INIT INFO
+# Provides:          ShadowsocksR
+# Required-Start:    $network $local_fs $remote_fs
+# Required-Stop:     $network $local_fs $remote_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: ShadowsocksR systemd wrapper
+### END INIT INFO
+case "$1" in
+  start)
+    systemctl start ssrmu.service && echo -e "\033[32m[信息]\033[0m ShadowsocksR 启动成功 !"
+    ;;
+  stop)
+    systemctl stop ssrmu.service && echo -e "\033[32m[信息]\033[0m ShadowsocksR 停止成功 !"
+    ;;
+  restart)
+    systemctl restart ssrmu.service && echo -e "\033[32m[信息]\033[0m ShadowsocksR 重启成功 !"
+    ;;
+  status)
+    systemctl status ssrmu.service --no-pager
+    ;;
+  *)
+    echo "使用方法: $0 { start | stop | restart | status }"
+    exit 1
+    ;;
+esac
+EOF
+    chmod +x "${INIT_FILE}"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+}
+
 patch_service(){
   ensure_ssr_jq
   patch_ssr_scripts
+  ensure_ssr_systemd_unit
   [[ -f "${INIT_FILE}" ]] || return 0
   local changed=0
   if grep -Eq '^[[:space:]]*python_ver=("python"|python|"/usr/local/bin/python"|/usr/local/bin/python)[[:space:]]*$' "${INIT_FILE}"; then
@@ -505,10 +640,11 @@ uninstall_ssr(){
   if [[ -x "${INIT_FILE}" ]]; then
     "${INIT_FILE}" stop >/dev/null 2>&1 || true
   fi
-  pkill -f 'shadowsocks/server\.py' >/dev/null 2>&1 || true
+  pkill -f 'shadowsocksr?/server\.py' >/dev/null 2>&1 || true
   if exists systemctl; then
+    systemctl disable --now ssrmu.service >/dev/null 2>&1 || true
     systemctl disable --now ssr-iptables-restore.service >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/ssr-iptables-restore.service
+    rm -f "${SSR_SYSTEMD_UNIT}" /etc/systemd/system/ssr-iptables-restore.service
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   rm -f "${INIT_FILE}" "${PATCHED_SCRIPT}" "${ORIGINAL_SCRIPT}" "${SSR_PY2_LINK}" "${SERVICE_RELOAD_STAMP}" /etc/ld.so.conf.d/python2.7-local.conf
@@ -550,6 +686,11 @@ main(){
       show_ssr_uris
       exit $?
       ;;
+    firewall)
+      require_root
+      sync_ssr_firewall
+      exit 0
+      ;;
     uninstall)
       uninstall_ssr
       exit 0
@@ -562,6 +703,7 @@ main(){
       ensure_python2
       ensure_cron
       install_iptables_restore_unit
+      [[ -s "${ORIGINAL_SCRIPT}" ]] && patch_original
       patch_service
       show_status
       exit 0
