@@ -12,7 +12,7 @@ set -Eeuo pipefail
 PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin
 export PATH
 
-VERSION="0.4.0"
+SCRIPT_VERSION="0.4.0"
 ORIGINAL_URL="${SSR_ORIGINAL_URL:-https://raw.githubusercontent.com/ToyoDAdoubiBackup/doubi/master/ssrmu.sh}"
 WORKDIR="${SSR_WORKDIR:-/root}"
 ORIGINAL_SCRIPT="${SSR_ORIGINAL_SCRIPT:-${WORKDIR}/ssrmu-origin.sh}"
@@ -369,7 +369,7 @@ uninstall_ssr(){
 
 show_help(){
   cat <<EOF
-ssrmu-modern.sh v${VERSION} - ShadowsocksR (Toyo ssrmu.sh) 现代 Linux 兼容启动器
+ssrmu-modern.sh v${SCRIPT_VERSION} - ShadowsocksR (Toyo ssrmu.sh) 现代 Linux 兼容启动器
 
 用法:
   ssr                 准备兼容环境并启动经典 ssrmu 交互菜单
@@ -402,7 +402,7 @@ main(){
     check)
       require_root
       load_os
-      info "ssrmu-modern v${VERSION} 环境检查模式 (OS: ${OS_ID})"
+      info "ssrmu-modern v${SCRIPT_VERSION} 环境检查模式 (OS: ${OS_ID})"
       install_base_deps
       ensure_python2
       ensure_cron
@@ -415,7 +415,7 @@ main(){
 
   require_root
   load_os
-  info "ssrmu-modern 兼容启动器 v${VERSION} (OS: ${OS_ID} ${OS_LIKE})"
+  info "ssrmu-modern 兼容启动器 v${SCRIPT_VERSION} (OS: ${OS_ID} ${OS_LIKE})"
   warn "注意：ShadowsocksR 为停止维护的遗留协议，抗主动探测能力较弱，建议新部署优先使用 Hysteria2 或 AnyTLS。"
   install_base_deps
   ensure_python2
