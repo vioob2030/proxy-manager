@@ -196,54 +196,60 @@ coexistence_doctor(){
 }
 
 uninstall_menu(){
-  echo -e "\n${BOLD}=== 卸载管理 ===${RESET}"
-  echo " 1. 仅卸载 Hysteria2（保留 proxyctl / AnyTLS / SSR）"
-  echo " 2. 仅卸载 AnyTLS（保留 proxyctl / Hysteria2 / SSR）"
-  echo " 3. 仅卸载 SSR（保留 proxyctl / Hysteria2 / AnyTLS）"
-  echo " 4. 卸载全部协议及统一管理脚本"
-  echo " 5. 仅删除统一管理脚本（保留已运行协议服务）"
-  echo " 0. 返回"
-  read -r -p "请选择 [0-5]: " ans
-  case "${ans}" in
-    1) "${HY2_BIN}" uninstall ;;
-    2) "${ANYTLS_BIN_CMD}" uninstall ;;
-    3) "${SSR_BIN}" uninstall ;;
-    4)
-      read -r -p "确认卸载所有协议并删除统一管理脚本？输入 YES 确认: " confirm
-      if [[ "${confirm}" == "YES" ]]; then
-        [[ -x "${SSR_BIN}" ]] && SSR_UNINSTALL_YES=1 "${SSR_BIN}" uninstall || true
-        if [[ -x "${ANYTLS_BIN_CMD}" && -f /etc/anytls/config.env ]]; then
-          printf 'YES\n' | "${ANYTLS_BIN_CMD}" uninstall || true
+  while true; do
+    echo -e "\n${BOLD}=== 卸载管理 ===${RESET}"
+    echo " 1. 仅卸载 Hysteria2（保留 proxyctl / AnyTLS / SSR）"
+    echo " 2. 仅卸载 AnyTLS（保留 proxyctl / Hysteria2 / SSR）"
+    echo " 3. 仅卸载 SSR（保留 proxyctl / Hysteria2 / AnyTLS）"
+    echo " 4. 卸载全部协议及统一管理脚本"
+    echo " 5. 仅删除统一管理脚本（保留已运行协议服务）"
+    echo " 0. 返回"
+    read -r -p "请选择 [0-5]: " ans || return 0
+    case "${ans}" in
+      1) "${HY2_BIN}" uninstall || true; pause_prompt "按回车键继续..." ;;
+      2) "${ANYTLS_BIN_CMD}" uninstall || true; pause_prompt "按回车键继续..." ;;
+      3) "${SSR_BIN}" uninstall || true; pause_prompt "按回车键继续..." ;;
+      4)
+        read -r -p "确认卸载所有协议并删除统一管理脚本？输入 YES 确认: " confirm || return 0
+        if [[ "${confirm}" == "YES" ]]; then
+          [[ -x "${SSR_BIN}" ]] && SSR_UNINSTALL_YES=1 "${SSR_BIN}" uninstall || true
+          if [[ -x "${ANYTLS_BIN_CMD}" && -f /etc/anytls/config.env ]]; then
+            printf 'YES\n' | "${ANYTLS_BIN_CMD}" uninstall || true
+          fi
+          if [[ -x "${HY2_BIN}" && ( -f /etc/hysteria/config.yaml || -f /etc/hy2-manager/users.db ) ]]; then
+            printf 'YES\n' | "${HY2_BIN}" uninstall || true
+          fi
+          rm -f /usr/local/bin/proxyctl /usr/local/bin/hy2 /usr/local/bin/anytls /usr/local/bin/ssr
+          rm -rf "${APP_DIR}" /etc/proxy-manager
+          info "全部协议及统一管理脚本已卸载。"
+          exit 0
+        else
+          echo "已取消。"
+          pause_prompt "按回车键继续..."
         fi
-        if [[ -x "${HY2_BIN}" && ( -f /etc/hysteria/config.yaml || -f /etc/hy2-manager/users.db ) ]]; then
-          printf 'YES\n' | "${HY2_BIN}" uninstall || true
+        ;;
+      5)
+        read -r -p "确认删除统一管理脚本及快捷命令？输入 YES 确认: " confirm || return 0
+        if [[ "${confirm}" == "YES" ]]; then
+          rm -f /usr/local/bin/proxyctl /usr/local/bin/hy2 /usr/local/bin/anytls /usr/local/bin/ssr
+          rm -rf "${APP_DIR}" /etc/proxy-manager
+          info "统一管理脚本已卸载。"
+          exit 0
+        else
+          echo "已取消。"
+          pause_prompt "按回车键继续..."
         fi
-        rm -f /usr/local/bin/proxyctl /usr/local/bin/hy2 /usr/local/bin/anytls /usr/local/bin/ssr
-        rm -rf "${APP_DIR}" /etc/proxy-manager
-        info "全部协议及统一管理脚本已卸载。"
-        exit 0
-      else
-        echo "已取消。"
-      fi
-      ;;
-    5)
-      read -r -p "确认删除统一管理脚本及快捷命令？输入 YES 确认: " confirm
-      if [[ "${confirm}" == "YES" ]]; then
-        rm -f /usr/local/bin/proxyctl /usr/local/bin/hy2 /usr/local/bin/anytls /usr/local/bin/ssr
-        rm -rf "${APP_DIR}" /etc/proxy-manager
-        info "统一管理脚本已卸载。"
-        exit 0
-      else
-        echo "已取消。"
-      fi
-      ;;
-    *) ;;
-  esac
+        ;;
+      0) return 0 ;;
+      *) warn "无效选项，请输入 0-5。" ;;
+    esac
+  done
 }
 
 pause_prompt(){
+  local msg="${1:-按回车键返回总菜单...}"
   echo
-  read -r -p "按回车键返回总菜单..." _ || true
+  read -r -p "${msg}" _ || return 0
 }
 
 bbr_status_brief(){
@@ -380,10 +386,10 @@ bbr_tuning_menu(){
     echo "-------------------------------------------"
     read -r -p "请选择 [0-4]: " ans || return 0
     case "${ans}" in
-      1) apply_bbr_and_tuning "full" || true; pause_prompt ;;
-      2) apply_bbr_and_tuning "bbr_only" || true; pause_prompt ;;
-      3) show_network_tuning_params; pause_prompt ;;
-      4) reset_network_tuning || true; pause_prompt ;;
+      1) apply_bbr_and_tuning "full" || true; pause_prompt "按回车键继续..." ;;
+      2) apply_bbr_and_tuning "bbr_only" || true; pause_prompt "按回车键继续..." ;;
+      3) show_network_tuning_params; pause_prompt "按回车键继续..." ;;
+      4) reset_network_tuning || true; pause_prompt "按回车键继续..." ;;
       0) return 0 ;;
       *) warn "无效选项，请输入 0-4。" ;;
     esac
@@ -419,7 +425,7 @@ interactive_menu(){
       4) show_overview; pause_prompt ;;
       5) coexistence_doctor; pause_prompt ;;
       6) "${HY2_BIN}" update-manager || true; pause_prompt ;;
-      7) uninstall_menu; pause_prompt ;;
+      7) uninstall_menu ;;
       8) bbr_tuning_menu || true ;;
       0) exit 0 ;;
       *) warn "无效选项，请输入 0-8。" ;;

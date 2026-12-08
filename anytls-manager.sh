@@ -660,20 +660,20 @@ interactive_menu(){
     echo "-----------------------------------------"
     read -r -p "请输入选项 [0-9]: " choice || exit 0
     case "${choice}" in
-      1) install_anytls || true ;;
-      2) update_anytls || true ;;
-      3) show_client_info || true ;;
-      4) edit_config || true ;;
-      5) require_root && systemctl start anytls-server.service && info "已启动。" ;;
-      6) require_root && systemctl stop anytls-server.service && info "已停止。" ;;
-      7) require_root && systemctl restart anytls-server.service && info "已重启。" ;;
+      1) ( install_anytls ) || true ;;
+      2) ( update_anytls ) || true ;;
+      3) ( show_client_info ) || true ;;
+      4) ( edit_config ) || true ;;
+      5) ( require_root && systemctl start anytls-server.service && info "已启动。" ) || true ;;
+      6) ( require_root && systemctl stop anytls-server.service && info "已停止。" ) || true ;;
+      7) ( require_root && systemctl restart anytls-server.service && info "已重启。" ) || true ;;
       8) journalctl -u anytls-server.service -n 50 --no-pager || true ;;
-      9) uninstall_anytls || true ;;
+      9) ( uninstall_anytls ) || true ;;
       0) exit 0 ;;
-      *) warn "无效选项，请输入 0-9。" ;;
+      *) warn "无效选项，请输入 0-9。"; continue ;;
     esac
     echo
-    read -r -p "按回车键继续..." _ || true
+    read -r -p "按回车键继续..." _ || exit 0
   done
 }
 

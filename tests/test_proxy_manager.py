@@ -365,17 +365,138 @@ class ShellScriptsTests(unittest.TestCase):
             self.assertIn("请输入数字 [0-15]：", content)
             self.assertIn("请输入正确的数字 [0-15]", content)
             subprocess.run(["bash", "-n", patched], check=True)
-            # Verify entering 0 exits cleanly with code 0
+            # Verify entering 0 touches SSR_EXIT_SENTINEL and exits cleanly with code 0
+            exit_sentinel = os.path.join(tmpdir, "exit_sentinel")
             run_zero = subprocess.run(
                 ["bash", patched],
                 input="0\n",
                 cwd=tmpdir,
+                env={**os.environ, "SSR_EXIT_SENTINEL": exit_sentinel},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 check=True,
             )
             self.assertIn("已退出", run_zero.stdout)
+            self.assertTrue(os.path.exists(exit_sentinel))
+
+            # Verify full interactive loop in ssrmu-modern.sh pauses after action 1 and exits only on 0
+            loop_cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/lib.sh" && '
+                f'source "{tmpdir}/lib.sh" && '
+                f'PATCHED_SCRIPT="{patched}" && '
+                f'SSR_PY2_LINK="$(command -v bash)" && '
+                'require_root(){ :; }; load_os(){ OS_ID=debian; OS_LIKE=debian; }; '
+                'install_base_deps(){ :; }; ensure_python2(){ :; }; ensure_cron(){ :; }; '
+                'install_iptables_restore_unit(){ :; }; download_original(){ :; }; '
+                'patch_original(){ :; }; patch_service(){ :; }; service_patch_watch(){ :; }; '
+                'main'
+            )
+            loop_res = subprocess.run(
+                ["bash", "-c", loop_cmd],
+                input="1\n\n0\n",
+                cwd=tmpdir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            loop_combined = loop_res.stdout + loop_res.stderr
+            self.assertIn("one", loop_combined)
+            self.assertNotIn("请输入正确的数字", loop_combined)
+            self.assertEqual(loop_combined.count("升级脚本"), 2)
+            self.assertIn("已退出", loop_combined)
+
+    def test_hy2ctl_menu_loop_pause_and_submenu_behavior(self):
+        leaf_calls = []
+
+        def leaf_ok():
+            leaf_calls.append("ok")
+
+        def leaf_fail():
+            leaf_calls.append("fail")
+            raise SystemExit("boom error")
+
+        def submenu():
+            return hy2ctl.menu_loop(
+                "子菜单",
+                [("1", "子动作")],
+                "0-1",
+                {"1": leaf_ok},
+            )
+
+        with mock.patch("builtins.input", side_effect=[
+            "99",  # invalid in main -> no pause
+            "1",   # leaf_ok -> pause once
+            "",    # pause prompt enter
+            "2",   # leaf_fail -> SystemExit caught -> pause once
+            "",    # pause prompt enter
+            "3",   # enter submenu
+            "1",   # sub leaf_ok -> pause inside submenu
+            "",    # pause prompt enter inside submenu
+            "0",   # return from submenu -> NO extra pause in main!
+            "0",   # exit main
+        ]) as mock_input:
+            out_buf = []
+            with mock.patch("builtins.print", side_effect=lambda *a, **k: out_buf.append(" ".join(str(x) for x in a))):
+                hy2ctl.menu_loop(
+                    "主菜单",
+                    [("1", "动作1"), ("2", "报错动作"), ("3", "进入子菜单")],
+                    "0-3",
+                    {"1": leaf_ok, "2": leaf_fail, "3": submenu},
+                    return_label="退出",
+                    main=True,
+                )
+
+        self.assertEqual(leaf_calls, ["ok", "fail", "ok"])
+        prompt_calls = [call.args[0] for call in mock_input.call_args_list if call.args]
+        self.assertEqual(sum(1 for p in prompt_calls if "按回车键" in p), 3)
+        self.assertEqual(sum(1 for line in out_buf if "请输入正确的数字 [0-3]" in line), 1)
+        self.assertIn("boom error", out_buf)
+
+    def test_anytls_interactive_menu_stays_on_fatal_and_skips_pause_on_invalid(self):
+        script = os.path.join(REPO_ROOT, "anytls-manager.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/anytls_lib.sh" && '
+                f'source "{tmpdir}/anytls_lib.sh" && '
+                f'show_status(){{ echo "STATUS_OK"; }}; '
+                f'show_client_info(){{ fatal "未找到 AnyTLS 配置"; }}; '
+                f'interactive_menu'
+            )
+            res = subprocess.run(
+                ["bash", "-c", cmd],
+                input="99\n3\n\n0\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            combined = res.stdout + res.stderr
+            self.assertEqual(combined.count("无效选项，请输入 0-9。"), 1)
+            self.assertIn("未找到 AnyTLS 配置", combined)
+            self.assertEqual(res.stdout.count("STATUS_OK"), 3)
+
+    def test_proxyctl_uninstall_menu_pause_and_zero_return(self):
+        script = os.path.join(REPO_ROOT, "proxyctl.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/proxyctl_lib.sh" && '
+                f'source "{tmpdir}/proxyctl_lib.sh" && '
+                f'HY2_BIN="echo" && uninstall_menu'
+            )
+            res = subprocess.run(
+                ["bash", "-c", cmd],
+                input="99\n1\n\n0\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            combined = res.stdout + res.stderr
+            # 99 skips pause -> 1 runs uninstall and consumes trailing \n in pause_prompt -> 0 returns cleanly
+            self.assertEqual(combined.count("无效选项，请输入 0-5。"), 1)
+            self.assertEqual(combined.count("=== 卸载管理 ==="), 3)
 
 
 if __name__ == "__main__":

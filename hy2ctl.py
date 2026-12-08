@@ -302,6 +302,13 @@ def input_choice(range_text="0-9"):
         return "0"
 
 
+def pause_prompt(msg="按回车键继续..."):
+    try:
+        input(f"\n{msg}")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 def handle_menu_error(exc, main=False):
     if isinstance(exc, KeyboardInterrupt):
         print("\n已退出。" if main else "\n已返回上级菜单。")
@@ -314,28 +321,37 @@ def handle_menu_error(exc, main=False):
     return "continue"
 
 
-def menu_loop(title, items, range_text, actions, return_label="返回上级菜单", main=False, before_render=None):
+def menu_loop(title, items, range_text, actions, return_label="返回上级菜单", main=False, before_render=None, pause_after=True):
     while True:
         if before_render:
             before_render()
         choice = render_menu(title, items, range_text, return_label=return_label, main=main)
         if choice == "0":
             print("已退出。" if main else "已返回上级菜单。")
-            return
+            return None if main else "no_pause"
         action = actions.get(choice)
         if not action:
             print(f"请输入正确的数字 [{range_text}]")
             continue
         try:
-            if action() == "exit":
-                return
+            result = action()
         except (KeyboardInterrupt, SystemExit, Exception) as e:
             if handle_menu_error(e, main=main) == "return":
-                return
+                return None if main else "no_pause"
+            if pause_after:
+                pause_prompt("按回车键返回上级菜单..." if not main else "按回车键继续...")
+            continue
+        if result == "exit":
+            return None if main else "exit"
+        if pause_after and result != "no_pause":
+            pause_prompt("按回车键返回上级菜单..." if not main else "按回车键继续...")
 
 
 def run_menu_action(func, pause_after=False):
-    func()
+    result = func()
+    if pause_after and result not in ("exit", "no_pause"):
+        pause_prompt()
+    return result
 
 
 def hysteria_version(path=HYSTERIA_BIN):
@@ -1314,7 +1330,7 @@ def traffic_control_menu():
         set_setting("traffic_control_iface", value)
         print("出口网卡设置已更新。")
 
-    menu_loop(
+    return menu_loop(
         "服务端平滑限速（实验）",
         [
             ("1", "启用并应用规则"),
@@ -1506,7 +1522,7 @@ def uninstall():
     confirm = input("确认卸载请输入 YES\n(默认: 取消): ").strip()
     if confirm != "YES":
         print("已取消。")
-        return
+        return False
     run("systemctl disable --now hysteria-server.service hy2-auth.service hy2-monitor.timer hy2-monitor.service", check=False)
     clear_traffic_control(quiet=True)
     set_setting("port_hopping", "")
@@ -1527,6 +1543,7 @@ def uninstall():
     run(f"rm -rf {ETC_DIR} {HYSTERIA_DIR}", check=False)
     info("Hysteria2 内核、配置、数据库和 systemd 服务已卸载干净（proxyctl / AnyTLS / SSR 均已保留）。")
     tip("已安装的 BBR/fq 系统优化配置会保留。")
+    return True
 
 
 def parse_mbps(value):
@@ -3005,7 +3022,7 @@ def settings_menu():
         else:
             print("请输入大于 0 的数字。")
 
-    menu_loop(
+    return menu_loop(
         "系统设置",
         [
             ("1", "修改公开地址"),
@@ -3044,7 +3061,7 @@ def maintenance_menu():
             ["安装脚本", INSTALL_URL],
         ], label_width=14)
 
-    menu_loop(
+    return menu_loop(
         "维护与修复",
         [
             ("1", "更新管理脚本并同步配置"),
@@ -3063,7 +3080,7 @@ def maintenance_menu():
 
 
 def user_menu():
-    menu_loop(
+    return menu_loop(
         "你要做什么？",
         [
             ("1", "添加 用户配置"),
@@ -3098,7 +3115,7 @@ def user_menu():
 
 
 def traffic_menu():
-    menu_loop(
+    return menu_loop(
         "流量与连接",
         [
             ("1", "显示在线 IP 和地理位置"),
@@ -3117,7 +3134,7 @@ def traffic_menu():
 
 
 def service_menu():
-    menu_loop(
+    return menu_loop(
         "服务管理",
         [
             ("1", "启动服务"),
@@ -3138,7 +3155,7 @@ def service_menu():
 
 
 def advanced_menu():
-    menu_loop(
+    return menu_loop(
         "高级 / 实验功能",
         [
             ("1", "查看服务日志"),
@@ -3155,7 +3172,7 @@ def advanced_menu():
 
 
 def tools_menu():
-    menu_loop(
+    return menu_loop(
         "系统工具",
         [
             ("1", "安装 / 启用 BBR"),
@@ -3182,8 +3199,9 @@ def tools_menu():
 def menu():
     init_db()
     def uninstall_and_exit():
-        uninstall()
-        return "exit"
+        if uninstall():
+            pause_prompt("按回车键退出...")
+            return "exit"
 
     menu_loop(
         "Hysteria2 多用户一键管理脚本",

@@ -314,18 +314,39 @@ text = text.replace('请输入数字 [1-15]：', '请输入数字 [0-15]：')
 text = text.replace('请输入正确的数字 [1-15]', '请输入正确的数字 [0-15]')
 
 old_case = 'case "$num" in\n\t1)'
-new_case = 'case "$num" in\n\t0)\n\techo "已退出。"\n\texit 0\n\t;;\n\t1)'
+new_case = (
+    'case "$num" in\n'
+    '\t0)\n'
+    '\tif [[ -n "${SSR_EXIT_SENTINEL:-}" ]]; then : > "${SSR_EXIT_SENTINEL}"; fi\n'
+    '\techo "已退出。"\n'
+    '\texit 0\n'
+    '\t;;\n'
+    '\t1)'
+)
 if '\t0)\n' not in text and old_case in text:
     text = text.replace(old_case, new_case, 1)
 
-# 2. Allow 0 to cancel/return cleanly in Modify_Config and Other_functions
+# 2. Allow 0/empty to return cleanly to SSR main menu without triggering pause
+old_cancel_ret = 'if [[ -n "${SSR_CANCEL_SENTINEL:-}" ]]; then : > "${SSR_CANCEL_SENTINEL}"; fi; echo "已返回。"; exit 0'
 text = text.replace(
     '[[ -z "${ssr_modify}" ]] && echo "已取消..." && exit 1',
-    '[[ -z "${ssr_modify}" || "${ssr_modify}" == "0" ]] && echo "已返回。" && exit 0',
+    f'[[ -z "${{ssr_modify}}" || "${{ssr_modify}}" == "0" ]] && {{ {old_cancel_ret}; }}',
 )
 text = text.replace(
     '[[ -z "${other_num}" ]] && echo "已取消..." && exit 1',
-    '[[ -z "${other_num}" || "${other_num}" == "0" ]] && echo "已返回。" && exit 0',
+    f'[[ -z "${{other_num}}" || "${{other_num}}" == "0" ]] && {{ {old_cancel_ret}; }}',
+)
+text = text.replace(
+    '[[ -z "${bbr_num}" ]] && echo "已取消..." && exit 1',
+    f'[[ -z "${{bbr_num}}" || "${{bbr_num}}" == "0" ]] && {{ {old_cancel_ret}; }}',
+)
+text = text.replace(
+    ' ${Tip} 用户的用户名和端口是无法修改，如果需要修改请使用脚本的 手动修改功能 !"',
+    ' ${Green_font_prefix} 0.${Font_color_suffix} 返回 SSR 主菜单\n \n ${Tip} 用户的用户名和端口是无法修改，如果需要修改请使用脚本的 手动修改功能 !"',
+)
+text = text.replace(
+    '—— 说明：该功能适合于SSR服务端经常进程结束，启动该功能后会每分钟检测一次，当进程不存在则自动启动SSR服务端。"',
+    '—— 说明：该功能适合于SSR服务端经常进程结束，启动该功能后会每分钟检测一次，当进程不存在则自动启动SSR服务端。\n  ${Green_font_prefix} 0.${Font_color_suffix} 返回 SSR 主菜单"',
 )
 
 with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -468,22 +489,47 @@ main(){
   patch_original
   patch_service
 
-  local py2_shim_dir
+  local py2_shim_dir state_dir exit_sentinel cancel_sentinel
   py2_shim_dir="$(mktemp -d)"
+  state_dir="$(mktemp -d)"
+  exit_sentinel="${state_dir}/exit"
+  cancel_sentinel="${state_dir}/cancel"
   ln -sfn "${SSR_PY2_LINK}" "${py2_shim_dir}/python"
 
   service_patch_watch &
   watcher_pid=$!
-  trap 'kill "${watcher_pid}" >/dev/null 2>&1 || true; rm -rf "${py2_shim_dir}"' EXIT
+  trap 'kill "${watcher_pid}" >/dev/null 2>&1 || true; rm -rf "${py2_shim_dir}" "${state_dir}"' EXIT
 
-  set +e
-  PATH="${py2_shim_dir}:${PATH}" bash "${PATCHED_SCRIPT}" "$@"
-  rc=$?
-  set -e
+  rc=0
+  if [[ $# -gt 0 ]]; then
+    set +e
+    PATH="${py2_shim_dir}:${PATH}" bash "${PATCHED_SCRIPT}" "$@"
+    rc=$?
+    set -e
+  else
+    while true; do
+      rm -f "${exit_sentinel}" "${cancel_sentinel}"
+      set +e
+      PATH="${py2_shim_dir}:${PATH}" \
+        SSR_EXIT_SENTINEL="${exit_sentinel}" \
+        SSR_CANCEL_SENTINEL="${cancel_sentinel}" \
+        bash "${PATCHED_SCRIPT}"
+      rc=$?
+      set -e
+      if [[ -e "${exit_sentinel}" ]]; then
+        rc=0
+        break
+      fi
+      if [[ ! -e "${cancel_sentinel}" ]]; then
+        echo
+        read -r -p "按回车键返回 SSR 菜单..." _ || break
+      fi
+    done
+  fi
 
   patch_service
   kill "${watcher_pid}" >/dev/null 2>&1 || true
-  rm -rf "${py2_shim_dir}"
+  rm -rf "${py2_shim_dir}" "${state_dir}"
   trap - EXIT
   exit "${rc}"
 }
