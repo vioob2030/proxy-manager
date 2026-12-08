@@ -330,7 +330,7 @@ class ShellScriptsTests(unittest.TestCase):
                     'python_ver="python"\n'
                     'python_ver=`python -h`\n'
                     'match_add=$(python mujson_mgr.py -a -u "alice" -p 12345)\n'
-                    "grep 'python'\n"
+                    "grep 'python' /dev/null\n"
                     'mv "jq-linux32" "jq"\n'
                     '\techo -e "\n'
                     ' ${Green_font_prefix}15.${Font_color_suffix} 升级脚本\n'
@@ -359,7 +359,7 @@ class ShellScriptsTests(unittest.TestCase):
             self.assertIn('python_ver="/usr/local/bin/ssrmu-python2"', content)
             self.assertIn("`/usr/local/bin/ssrmu-python2 -h`", content)
             self.assertIn("$(/usr/local/bin/ssrmu-python2 mujson_mgr.py -a", content)
-            self.assertIn("grep 'python'\n", content)
+            self.assertIn("grep 'python' /dev/null\n", content)
             self.assertIn('command -v jq', content)
             self.assertIn("0.${Font_color_suffix} 返回 / 退出", content)
             self.assertIn("请输入数字 [0-15]：", content)
@@ -369,6 +369,7 @@ class ShellScriptsTests(unittest.TestCase):
             run_zero = subprocess.run(
                 ["bash", patched],
                 input="0\n",
+                cwd=tmpdir,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
