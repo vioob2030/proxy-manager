@@ -50,27 +50,28 @@ bash <(curl -fsSL https://raw.githubusercontent.com/你的用户名/你的仓库
 | 命令 | 说明 |
 | --- | --- |
 | `proxyctl` | 打开 Hysteria2 + AnyTLS + SSR 统一交互主菜单 |
+| `proxyctl nodes` | 一键汇总查看所有已安装协议的节点分享链接 |
 | `proxyctl status` | 查看三协议运行状态与 BBR 拥塞控制总览 |
 | `proxyctl doctor` | 运行多协议共存健康检查（端口冲突、Python 隔离、防火墙与 `hy2 doctor`） |
 | `proxyctl tune` | 一键开启 BBR 并应用 QUIC/UDP + TCP 代理网络调优 |
 | `proxyctl bbr` | 打开 BBR 与网络调优子菜单（支持开启、查看参数、还原） |
 | `proxyctl update` | 拉取最新脚本，自动做语法校验与只读自检，失败自动回滚 |
-| `hy2` | 进入 Hysteria2 多用户管理主菜单（支持 `hy2 doctor` / `hy2 online` 等全部子命令） |
-| `anytls` | 进入官方 AnyTLS 管理菜单（支持 `anytls install` / `info` / `edit` / `update` / `logs`） |
-| `ssr` | 准备兼容环境并启动经典 `ssrmu.sh` 交互菜单（支持 `ssr status` / `ssr check` / `ssr uninstall`） |
+| `hy2` | 进入 Hysteria2 精简管理菜单（支持 `hy2 uri` / `hy2 doctor` 等全部子命令） |
+| `anytls` | 进入官方 AnyTLS 管理菜单（支持 `anytls install` / `info` / `uri` / `edit` / `update` / `logs`） |
+| `ssr` | 准备兼容环境并启动 `ssrmu.sh` 菜单（支持 `ssr uri` / `ssr status` / `ssr check` / `ssr uninstall`） |
 
 ## 合并与优化亮点
 
 1. **官方规格 Hysteria2 多用户管理（`hy2ctl.py` v1.6.0）**
    - 官方二进制下载支持 GitHub Release SHA-256 校验与旧内核备份自动轮转保留（默认保留最近 3 份）。
-   - 严格按照 [Hysteria2 官方 URI 规范](https://v2.hysteria.network/docs/developers/URI-Scheme/) 输出分享链接（移除非标带宽与 v1 参数、支持 IPv6 方括号、IP SNI 自动省略、自签证书 `pinSHA256`、`#username`、可选 `obfs=salamander` 与 `mport`）。
+   - 严格按照 [Hysteria2 官方 URI 规范](https://v2.hysteria.network/docs/developers/URI-Scheme/) 输出分享链接（移除非标带宽与 v1 参数、支持 IPv6 方括号、IP SNI 自动省略、自签证书 `pinSHA256`、`#Hysteria2` 统一节点名、可选 `obfs=salamander` 与 `mport`）。
    - 支持自定义 UDP 端口、UDP 端口跳跃、ACME 自动域名证书、`masquerade: proxy` 反代伪装与 Salamander 混淆；流量监控引入补偿暂存防止异常丢账，全系统统一 UTC 计时。
 2. **官方规格 AnyTLS 一键脚本（`anytls-manager.sh` v1.1.0）**
    - 直接从官方 [anytls/anytls-go Releases](https://github.com/anytls/anytls-go/releases) 拉取 `linux_amd64` / `linux_arm64` 预编译二进制，内置 GitHub API 限流重定向兜底与官方 SHA-256 校验，托管为加固型 `systemd` 服务（`anytls-server.service`）。
-   - 严格按照官方 [AnyTLS URI 规范](https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md) 与 RFC 6066 生成分享链接，并输出合规的 **Mihomo (Clash.Meta)** 与 **sing-box 1.12+** 节点配置片段（纯 IP 节点不误填 SNI）。
+   - 严格按照官方 [AnyTLS URI 规范](https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md) 与 RFC 6066 生成高亮分享链接（`#AnyTLS`，纯 IP SNI 自动省略）。
    - 支持 IPv4/IPv6 双栈防火墙放行、改端口自动清理旧规则与非交互安装：`ANYTLS_NONINTERACTIVE=1 ANYTLS_PORT=8443 anytls install`。
 3. **Python 2 路径隔离与 ARM64 兼容（`ssrmu-modern.sh` v0.4.0）**
-   - 不再覆盖全局 `/usr/local/bin/python`，改用专用隔离路径 `/usr/local/bin/ssrmu-python2` 仅给 `ssrmu.sh` 和 `/etc/init.d/ssrmu` 使用；自动绑定系统 `jq` 修复 ARM64 架构兼容性，禁止向 Ubuntu 混加 Debian bullseye 源，源码编译后自动清理构建残留，并支持 `ssr uninstall` 独立卸载。
+   - 不再覆盖全局 `/usr/local/bin/python`，改用专用隔离路径 `/usr/local/bin/ssrmu-python2` 仅给 `ssrmu.sh` 和 `/etc/init.d/ssrmu` 使用；自动绑定系统 `jq` 修复 ARM64 架构兼容性，禁止向 Ubuntu 混加 Debian bullseye 源，源码编译后自动清理构建残留，移除失效二维码输出并为 `ssr://` 链接自动写入 `SSR` 节点备注，支持 `ssr uri` 与 `ssr uninstall`。
 4. **多协议防火墙与端口共存保护**
    - `ssr-iptables-restore.service` 动态读取 Hysteria2 实际端口与 AnyTLS 端口，兼容 `iptables`/`ip6tables` 放行规则。
    - `proxyctl doctor` 自动校验三协议真实监听端口冲突、外部占用、Python 2 / `jq` 隔离状态及 `hy2 doctor`。
