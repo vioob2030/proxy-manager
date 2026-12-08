@@ -94,18 +94,3 @@ proxy-manager/
 ├── .gitignore
 └── .gitattributes      # 强制 LF 换行，避免 Windows 提交破坏脚本执行
 ```
-
-## 上传到 GitHub
-
-在本地解压后直接初始化并推送到你的新仓库即可：
-
-```bash
-cd proxy-manager
-git init -b main
-git add .
-git commit -m "feat: unified proxy-manager for Hysteria2, official AnyTLS, and SSR"
-git remote add origin https://github.com/vioob2030/proxy-manager.git
-git push -u origin main
-```
-
-> 如果你的 GitHub 仓库名不是 `proxy-manager`，只需把 `install.sh`、`hy2ctl.py` 和 `README.md` 中的 `proxy-manager` 批量替换，或安装时直接传入 `PROXY_MANAGER_REPO` 环境变量即可。
