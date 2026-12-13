@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
 set -eu
+umask 0022
 
 APP_DIR="/opt/proxy-manager"
 SOURCE_ENV="/etc/proxy-manager/source.env"
@@ -48,11 +49,13 @@ install_deps() {
 persist_source_config() {
   mkdir -p "$(dirname "$SOURCE_ENV")"
   chmod 0700 "$(dirname "$SOURCE_ENV")"
-  umask 0177
-  cat > "$SOURCE_ENV" <<EOF
+  (
+    umask 0177
+    cat > "$SOURCE_ENV" <<EOF
 PROXY_MANAGER_REPO="${REPO_URL}"
 PROXY_MANAGER_BRANCH="${BRANCH}"
 EOF
+  )
   chmod 0600 "$SOURCE_ENV"
 }
 
@@ -69,7 +72,7 @@ validate_staged_tree() {
 
 sync_project() {
   TMP_DIR="$(mktemp -d)"
-  trap cleanup EXIT
+  trap cleanup EXIT INT TERM HUP
 
   echo "正在拉取 proxy-manager 项目 (${REPO_URL} @ ${BRANCH})..."
   if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$TMP_DIR/src" 2>/dev/null; then
@@ -93,6 +96,10 @@ sync_project() {
   ln -sf "$APP_DIR/hy2.sh" "$HY2_BIN"
   ln -sf "$APP_DIR/anytls-manager.sh" "$ANYTLS_BIN"
   ln -sf "$APP_DIR/ssrmu-modern.sh" "$SSR_BIN"
+
+  cleanup
+  TMP_DIR=""
+  trap - EXIT INT TERM HUP
 }
 
 main() {

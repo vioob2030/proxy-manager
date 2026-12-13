@@ -11,6 +11,7 @@ set -Eeuo pipefail
 
 PATH=/usr/local/bin:/usr/local/sbin:/bin:/sbin:/usr/bin:/usr/sbin:~/bin
 export PATH
+umask 0022
 
 SCRIPT_VERSION="0.4.0"
 ORIGINAL_URL="${SSR_ORIGINAL_URL:-https://raw.githubusercontent.com/ToyoDAdoubiBackup/doubi/master/ssrmu.sh}"
@@ -229,10 +230,42 @@ ensure_cron(){
   service cron restart >/dev/null 2>&1 || service crond restart >/dev/null 2>&1 || true
 }
 
+restore_ssr_firewall(){
+  if [[ -s /etc/iptables.up.rules ]] && exists iptables-restore; then
+    iptables-restore < /etc/iptables.up.rules || true
+  fi
+  if [[ -s /etc/ip6tables.up.rules ]] && exists ip6tables-restore; then
+    ip6tables-restore < /etc/ip6tables.up.rules || true
+  fi
+  local hp="" ap="" fw
+  if [[ -f /etc/hysteria/config.yaml ]]; then
+    hp="$(sed -n 's/^listen:[[:space:]]*.*:\([0-9][0-9]*\).*/\1/p' /etc/hysteria/config.yaml | head -n 1 || true)"
+    hp="${hp:-443}"
+  fi
+  if [[ -f /etc/anytls/config.env ]]; then
+    ap="$(grep -E '^LISTEN_PORT=' /etc/anytls/config.env | head -n 1 | cut -d= -f2 | tr -d '"\r' || true)"
+  fi
+  for fw in iptables ip6tables; do
+    exists "${fw}" || continue
+    case "${hp}" in
+      ""|*[!0-9]*) ;;
+      *) "${fw}" -C INPUT -p udp --dport "${hp}" -j ACCEPT 2>/dev/null || "${fw}" -I INPUT -p udp --dport "${hp}" -j ACCEPT || true ;;
+    esac
+    case "${ap}" in
+      ""|*[!0-9]*) ;;
+      *) "${fw}" -C INPUT -p tcp --dport "${ap}" -j ACCEPT 2>/dev/null || "${fw}" -I INPUT -p tcp --dport "${ap}" -j ACCEPT || true ;;
+    esac
+  done
+  sync_ssr_firewall
+}
+
 install_iptables_restore_unit(){
   exists systemctl || return 0
+  local unit_path="/etc/systemd/system/ssr-iptables-restore.service"
+  local tmp_unit
+  tmp_unit="$(mktemp)"
   # After restoring SSR iptables rules, preserve Hysteria2 UDP port and AnyTLS TCP port rules.
-  cat >/etc/systemd/system/ssr-iptables-restore.service <<'EOF'
+  cat >"${tmp_unit}" <<'EOF'
 [Unit]
 Description=Restore iptables rules for ShadowsocksR (Hysteria2/AnyTLS coexistence-safe)
 DefaultDependencies=no
@@ -241,14 +274,18 @@ Wants=network-pre.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'test -s /etc/iptables.up.rules && command -v iptables-restore >/dev/null 2>&1 && iptables-restore < /etc/iptables.up.rules || true; test -s /etc/ip6tables.up.rules && command -v ip6tables-restore >/dev/null 2>&1 && ip6tables-restore < /etc/ip6tables.up.rules || true; hp=""; if [ -f /etc/hysteria/config.yaml ]; then hp=$(sed -n "s/^listen:[[:space:]]*.*:\([0-9][0-9]*\).*/\1/p" /etc/hysteria/config.yaml | head -n 1); hp=${hp:-443}; fi; ap=""; if [ -f /etc/anytls/config.env ]; then ap=$(grep -E "^LISTEN_PORT=" /etc/anytls/config.env | head -n 1 | cut -d= -f2 | tr -d "\"\r"); fi; for fw in iptables ip6tables; do command -v "$fw" >/dev/null 2>&1 || continue; case "$hp" in ""|*[!0-9]*) ;; *) "$fw" -C INPUT -p udp --dport "$hp" -j ACCEPT 2>/dev/null || "$fw" -I INPUT -p udp --dport "$hp" -j ACCEPT || true ;; esac; case "$ap" in ""|*[!0-9]*) ;; *) "$fw" -C INPUT -p tcp --dport "$ap" -j ACCEPT 2>/dev/null || "$fw" -I INPUT -p tcp --dport "$ap" -j ACCEPT || true ;; esac; done'
+ExecStart=/usr/local/bin/ssr restore-firewall
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  systemctl enable ssr-iptables-restore.service >/dev/null 2>&1 || true
+  if [[ ! -f "${unit_path}" ]] || ! cmp -s "${tmp_unit}" "${unit_path}"; then
+    install -m 0644 "${tmp_unit}" "${unit_path}"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable ssr-iptables-restore.service >/dev/null 2>&1 || true
+  fi
+  rm -f "${tmp_unit}"
 }
 
 ensure_ssr_jq(){
@@ -297,6 +334,10 @@ patch_original(){
     -e "s#^([[:space:]]*)python_ver=(\"python\"|python|\"/usr/local/bin/python\"|/usr/local/bin/python)([[:space:]]*)\$#\\1python_ver=\"${SSR_PY2_LINK}\"\\3#g" \
     -e "s#([[:space:](\`]|^)python[[:space:]]+(mujson_mgr\\.py|-h|-c)#\\1${SSR_PY2_LINK} \\2#g" \
     -e 's#mv "jq-linux32" "jq"#if command -v jq >/dev/null 2>\&1 \&\& [ "$(uname -m)" != "i386" ] \&\& [ "$(uname -m)" != "i686" ]; then ln -sfn "$(command -v jq)" "jq"; else mv "jq-linux32" "jq"; fi#g' \
+    -e 's#mv "jq-linux64" "jq"#if command -v jq >/dev/null 2>\&1 \&\& [ "$(uname -m)" != "i386" ] \&\& [ "$(uname -m)" != "i686" ]; then ln -sfn "$(command -v jq)" "jq"; else mv "jq-linux64" "jq"; fi#g' \
+    -e 's#chmod \+x /etc/init\.d/ssrmu#chmod 0755 /etc/init.d/ssrmu#g' \
+    -e 's#chmod \+x /etc/network/if-pre-up\.d/iptables#chmod 0755 /etc/network/if-pre-up.d/iptables#g' \
+    -e 's#chmod \+x \$\{jq_file\}#chmod 0755 ${jq_file}#g' \
     "${PATCHED_SCRIPT}"
 
   if exists python3; then
@@ -388,6 +429,10 @@ text = text.replace(
     'update-rc.d -f ssrmu remove',
     'systemctl disable --now ssrmu.service >/dev/null 2>&1 || true; rm -f /etc/systemd/system/ssrmu.service; update-rc.d -f ssrmu remove >/dev/null 2>&1 || true',
 )
+text = text.replace(
+    'echo -e "${Info} ShadowsocksR服务 管理脚本下载完成 !"',
+    'if command -v ssr >/dev/null 2>&1; then ssr sync-service >/dev/null 2>&1 || true; fi\n\techo -e "${Info} ShadowsocksR服务 管理脚本下载完成 !"',
+)
 
 with open(path, "w", encoding="utf-8", newline="\n") as f:
     f.write(text)
@@ -399,7 +444,7 @@ sync_ssr_firewall(){
   [[ -f "${SSR_MUDB_FILE}" ]] || return 0
   exists python3 || return 0
   local ports port
-  ports="$(python3 - "${SSR_MUDB_FILE}" << 'PY'
+  ports="$(python3 -c '
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -414,8 +459,7 @@ for r in rows:
     if isinstance(p, int) and 1 <= p <= 65535 and p not in seen:
         seen.add(p)
         print(p)
-PY
-)"
+' "${SSR_MUDB_FILE}")"
   [[ -n "${ports}" ]] || return 0
   for port in ${ports}; do
     if exists ufw && ufw status 2>/dev/null | head -n 1 | grep -qi active; then
@@ -489,7 +533,9 @@ EOF
 
   # Wrap /etc/init.d/ssrmu so classic ssrmu.sh start/stop/restart routes cleanly through systemd
   if [[ -f "${INIT_FILE}" ]] && ! grep -q 'ssrmu-modern-systemd-wrapper' "${INIT_FILE}"; then
-    cat > "${INIT_FILE}" <<'EOF'
+    local tmp_init
+    tmp_init="$(mktemp)"
+    cat > "${tmp_init}" <<'EOF'
 #!/bin/bash
 # ssrmu-modern-systemd-wrapper
 ### BEGIN INIT INFO
@@ -519,7 +565,8 @@ case "$1" in
     ;;
 esac
 EOF
-    chmod +x "${INIT_FILE}"
+    install -m 0755 "${tmp_init}" "${INIT_FILE}"
+    rm -f "${tmp_init}"
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
 }
@@ -672,6 +719,25 @@ ssrmu-modern.sh v${SCRIPT_VERSION} - ShadowsocksR (Toyo ssrmu.sh) 现代 Linux �
 EOF
 }
 
+_SSR_PY2_SHIM_DIR=""
+_SSR_STATE_DIR=""
+_SSR_WATCHER_PID=""
+
+cleanup_runtime(){
+  if [[ -n "${_SSR_WATCHER_PID:-}" ]]; then
+    kill "${_SSR_WATCHER_PID}" >/dev/null 2>&1 || true
+    _SSR_WATCHER_PID=""
+  fi
+  if [[ -n "${_SSR_PY2_SHIM_DIR:-}" && -d "${_SSR_PY2_SHIM_DIR}" ]]; then
+    rm -rf "${_SSR_PY2_SHIM_DIR}"
+  fi
+  if [[ -n "${_SSR_STATE_DIR:-}" && -d "${_SSR_STATE_DIR}" ]]; then
+    rm -rf "${_SSR_STATE_DIR}"
+  fi
+  _SSR_PY2_SHIM_DIR=""
+  _SSR_STATE_DIR=""
+}
+
 main(){
   case "${1:-}" in
     -h|--help|help)
@@ -689,6 +755,16 @@ main(){
     firewall)
       require_root
       sync_ssr_firewall
+      exit 0
+      ;;
+    restore-firewall)
+      require_root
+      restore_ssr_firewall
+      exit 0
+      ;;
+    sync-service)
+      require_root
+      patch_service
       exit 0
       ;;
     uninstall)
@@ -725,13 +801,15 @@ main(){
   local py2_shim_dir state_dir exit_sentinel cancel_sentinel
   py2_shim_dir="$(mktemp -d)"
   state_dir="$(mktemp -d)"
+  _SSR_PY2_SHIM_DIR="${py2_shim_dir}"
+  _SSR_STATE_DIR="${state_dir}"
   exit_sentinel="${state_dir}/exit"
   cancel_sentinel="${state_dir}/cancel"
   ln -sfn "${SSR_PY2_LINK}" "${py2_shim_dir}/python"
 
   service_patch_watch &
-  watcher_pid=$!
-  trap 'kill "${watcher_pid}" >/dev/null 2>&1 || true; rm -rf "${py2_shim_dir}" "${state_dir}"' EXIT
+  _SSR_WATCHER_PID=$!
+  trap cleanup_runtime EXIT INT TERM HUP
 
   rc=0
   if [[ $# -gt 0 ]]; then
@@ -761,9 +839,8 @@ main(){
   fi
 
   patch_service
-  kill "${watcher_pid}" >/dev/null 2>&1 || true
-  rm -rf "${py2_shim_dir}" "${state_dir}"
-  trap - EXIT
+  cleanup_runtime
+  trap - EXIT INT TERM HUP
   exit "${rc}"
 }
 

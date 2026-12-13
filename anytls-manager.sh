@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 0022
 
 # Official-spec AnyTLS (anytls/anytls-go) one-click installer & manager.
 # Reference:
@@ -81,11 +82,12 @@ latest_release_info(){
     return 0
   fi
 
-  local api_out
-  api_out="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 \
+  local api_json="" api_out=""
+  api_json="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 \
     -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/${ANYTLS_REPO}/releases/latest" 2>/dev/null \
-    | python3 - "${arch}" << 'PY' 2>/dev/null || true
+    "https://api.github.com/repos/${ANYTLS_REPO}/releases/latest" 2>/dev/null || true)"
+  if [[ -n "${api_json}" ]]; then
+    api_out="$(printf '%s' "${api_json}" | python3 -c '
 import json, sys
 arch = sys.argv[1]
 d = json.load(sys.stdin)
@@ -101,8 +103,8 @@ for a in d.get("assets", []):
         break
 if tag:
     print(f"{tag}|{sha}")
-PY
-  )"
+' "${arch}" 2>/dev/null || true)"
+  fi
   if [[ -n "${api_out}" ]]; then
     echo "${api_out}"
     return 0
@@ -139,6 +141,15 @@ backup_anytls_binary(){
   echo "${bak_file}"
 }
 
+_ANYTLS_TMPDIR=""
+
+cleanup_anytls_tmp(){
+  if [[ -n "${_ANYTLS_TMPDIR:-}" && -d "${_ANYTLS_TMPDIR}" ]]; then
+    rm -rf "${_ANYTLS_TMPDIR}"
+  fi
+  _ANYTLS_TMPDIR=""
+}
+
 download_and_install_binary(){
   local tag="$1"
   local expected_sha="${2:-}"
@@ -147,7 +158,8 @@ download_and_install_binary(){
   arch="$(detect_arch)"
   url="https://github.com/${ANYTLS_REPO}/releases/download/${tag}/anytls_${ver}_linux_${arch}.zip"
   tmpdir="$(mktemp -d)"
-  trap 'rm -rf "${tmpdir}"' RETURN
+  _ANYTLS_TMPDIR="${tmpdir}"
+  trap cleanup_anytls_tmp EXIT INT TERM HUP
 
   zip_path="${tmpdir}/anytls.zip"
   info "正在下载官方 anytls-go ${tag} (${arch})..."
@@ -172,6 +184,8 @@ download_and_install_binary(){
   mkdir -p "${ANYTLS_DIR}"
   chmod 0700 "${ANYTLS_DIR}"
   printf '%s\n' "${tag}" > "${ANYTLS_VER_FILE}"
+  cleanup_anytls_tmp
+  trap - EXIT INT TERM HUP
   info "已安装 ${ANYTLS_BIN} (${tag})"
 }
 
@@ -324,7 +338,9 @@ write_systemd_unit(){
     exec_cmd="${exec_cmd} -padding-scheme \"\${PADDING_SCHEME_FILE}\""
   fi
 
-  cat > "${ANYTLS_SERVICE}" <<EOF
+  local tmp_unit
+  tmp_unit="$(mktemp)"
+  cat > "${tmp_unit}" <<EOF
 [Unit]
 Description=AnyTLS Official Reference Server (anytls-go)
 After=network-online.target
@@ -351,6 +367,8 @@ RestrictSUIDSGID=true
 [Install]
 WantedBy=multi-user.target
 EOF
+  install -m 0644 "${tmp_unit}" "${ANYTLS_SERVICE}"
+  rm -f "${tmp_unit}"
   systemctl daemon-reload
   systemctl enable anytls-server.service >/dev/null 2>&1 || true
 }
@@ -441,12 +459,11 @@ install_anytls(){
   open_tcp_firewall "${LISTEN_PORT}"
 
   systemctl restart anytls-server.service
-  sleep 1
-  if systemctl is-active --quiet anytls-server.service; then
+  if verify_anytls_listening; then
     info "AnyTLS 服务已启动并设为开机自启！"
     show_client_info
   else
-    err "AnyTLS 启动失败，请查看日志："
+    err "AnyTLS 启动或监听异常，请查看日志："
     journalctl -u anytls-server.service -n 20 --no-pager || true
     exit 1
   fi
@@ -672,6 +689,21 @@ anytls-manager.sh v${SCRIPT_VERSION} - 官方 AnyTLS (anytls/anytls-go) 一键�
 EOF
 }
 
+service_action(){
+  local action="$1"
+  local msg="$2"
+  require_root
+  systemctl "${action}" anytls-server.service
+  info "${msg}"
+}
+
+run_menu_action(){
+  set +e
+  ( set -Eeuo pipefail; "$@" )
+  set -e
+  return 0
+}
+
 interactive_menu(){
   while true; do
     echo -e "\n${BOLD}${CYAN}=========================================${RESET}"
@@ -692,15 +724,15 @@ interactive_menu(){
     echo "-----------------------------------------"
     read -r -p "请输入选项 [0-9]: " choice || exit 0
     case "${choice}" in
-      1) ( install_anytls ) || true ;;
-      2) ( update_anytls ) || true ;;
-      3) ( show_client_info ) || true ;;
-      4) ( edit_config ) || true ;;
-      5) ( require_root && systemctl start anytls-server.service && info "已启动。" ) || true ;;
-      6) ( require_root && systemctl stop anytls-server.service && info "已停止。" ) || true ;;
-      7) ( require_root && systemctl restart anytls-server.service && info "已重启。" ) || true ;;
+      1) run_menu_action install_anytls ;;
+      2) run_menu_action update_anytls ;;
+      3) run_menu_action show_client_info ;;
+      4) run_menu_action edit_config ;;
+      5) run_menu_action service_action start "已启动。" ;;
+      6) run_menu_action service_action stop "已停止。" ;;
+      7) run_menu_action service_action restart "已重启。" ;;
       8) journalctl -u anytls-server.service -n 50 --no-pager || true ;;
-      9) ( uninstall_anytls ) || true ;;
+      9) run_menu_action uninstall_anytls ;;
       0) exit 0 ;;
       *) warn "无效选项，请输入 0-9。"; continue ;;
     esac
@@ -721,9 +753,9 @@ main(){
     firewall) sync_firewall ;;
     sync-unit) sync_unit ;;
     status) show_status ;;
-    start) require_root && systemctl start anytls-server.service && info "已启动。" ;;
-    stop) require_root && systemctl stop anytls-server.service && info "已停止。" ;;
-    restart) require_root && systemctl restart anytls-server.service && info "已重启。" ;;
+    start) service_action start "已启动。" ;;
+    stop) service_action stop "已停止。" ;;
+    restart) service_action restart "已重启。" ;;
     logs) journalctl -u anytls-server.service -n 50 --no-pager ;;
     uninstall) uninstall_anytls ;;
     *) err "未知子命令: $1"; show_help; exit 1 ;;

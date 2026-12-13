@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 0022
 
 APP_DIR="/opt/proxy-manager"
 HY2_BIN="/usr/local/bin/hy2"

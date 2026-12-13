@@ -622,6 +622,106 @@ class ShellScriptsTests(unittest.TestCase):
             self.assertIn("[SSR]", res_nodes.stdout)
             self.assertIn(ssr_uri, res_nodes.stdout)
 
+    def test_install_persist_source_config_preserves_umask(self):
+        script = os.path.join(REPO_ROOT, "install.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source_env = os.path.join(tmpdir, "etc-proxy", "source.env")
+            cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/install_lib.sh" && '
+                f'. "{tmpdir}/install_lib.sh" && '
+                f'SOURCE_ENV="{source_env}" REPO_URL="https://example.com/r.git" BRANCH="main" persist_source_config && '
+                f'umask'
+            )
+            res = subprocess.run(["sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            self.assertEqual(res.stdout.strip(), "0022")
+            self.assertEqual(oct(os.stat(source_env).st_mode & 0o777), "0o600")
+
+    def test_anytls_latest_release_info_and_tmp_cleanup(self):
+        script = os.path.join(REPO_ROOT, "anytls-manager.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_json = json.dumps({
+                "tag_name": "v0.0.13",
+                "assets": [
+                    {
+                        "name": "anytls_0.0.13_linux_amd64.zip",
+                        "digest": "sha256:7e80fc099ea54a71110d256dd60648c47c63c70a3c499eb1f6d7aaa4edb7016f",
+                    }
+                ],
+            })
+            cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/anytls_lib.sh" && '
+                f'source "{tmpdir}/anytls_lib.sh" && '
+                f'detect_arch(){{ echo "amd64"; }} && '
+                f'curl(){{ printf "%s" {json.dumps(fake_json)}; }} && '
+                f'latest_release_info'
+            )
+            res = subprocess.run(["bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            self.assertEqual(
+                res.stdout.strip(),
+                "v0.0.13|7e80fc099ea54a71110d256dd60648c47c63c70a3c499eb1f6d7aaa4edb7016f",
+            )
+            self.assertEqual(res.stderr.strip(), "")
+
+            # Verify download_and_install_binary cleans up temp dir on fatal exit
+            tmp_root = os.path.join(tmpdir, "tmproot")
+            os.makedirs(tmp_root)
+            fail_cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/anytls_lib.sh" && '
+                f'source "{tmpdir}/anytls_lib.sh" && '
+                f'detect_arch(){{ echo "amd64"; }} && '
+                f'curl(){{ : > "${{@: -1}}"; }} && '
+                f'TMPDIR="{tmp_root}" download_and_install_binary "v0.0.13" ""'
+            )
+            fail_res = subprocess.run(["bash", "-c", fail_cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertNotEqual(fail_res.returncode, 0)
+            self.assertEqual(os.listdir(tmp_root), [])
+
+            # Verify run_menu_action keeps set -e active inside action
+            menu_err_cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/anytls_lib.sh" && '
+                f'source "{tmpdir}/anytls_lib.sh" && '
+                f'bad_action(){{ false; echo "SHOULD_NOT_RUN"; }} && '
+                f'run_menu_action bad_action; echo "MENU_STILL_ALIVE"'
+            )
+            menu_res = subprocess.run(["bash", "-c", menu_err_cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            self.assertNotIn("SHOULD_NOT_RUN", menu_res.stdout)
+            self.assertIn("MENU_STILL_ALIVE", menu_res.stdout)
+
+    def test_ssrmu_patch_original_fixes_x86_jq_chmod_and_service_sync(self):
+        script = os.path.join(REPO_ROOT, "ssrmu-modern.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig = os.path.join(tmpdir, "ssrmu-origin.sh")
+            patched = os.path.join(tmpdir, "ssrmu.sh")
+            with open(orig, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/bin/bash\n"
+                    'mv "jq-linux64" "jq"\n'
+                    'chmod +x ${jq_file}\n'
+                    'chmod +x /etc/init.d/ssrmu\n'
+                    'chmod +x /etc/network/if-pre-up.d/iptables\n'
+                    'echo -e "${Info} ShadowsocksR服务 管理脚本下载完成 !"\n'
+                )
+            cmd = (
+                f'sed \'$d\' "{script}" > "{tmpdir}/lib.sh" && '
+                f'source "{tmpdir}/lib.sh" && '
+                f'ORIGINAL_SCRIPT="{orig}" PATCHED_SCRIPT="{patched}" patch_original'
+            )
+            subprocess.run(["bash", "-c", cmd], check=True)
+            with open(patched, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn('mv "jq-linux64" "jq"', content)
+            self.assertIn('command -v jq', content)
+            self.assertIn('chmod 0755 ${jq_file}', content)
+            self.assertIn('chmod 0755 /etc/init.d/ssrmu', content)
+            self.assertIn('chmod 0755 /etc/network/if-pre-up.d/iptables', content)
+            self.assertIn('ssr sync-service', content)
+            subprocess.run(["bash", "-n", patched], check=True)
+
+            # Verify restore-firewall subcommand in unit uses clean ExecStart without escapes
+            with open(script, "r", encoding="utf-8") as f:
+                ssr_src = f.read()
+            self.assertIn("ExecStart=/usr/local/bin/ssr restore-firewall", ssr_src)
+
 
 if __name__ == "__main__":
     unittest.main()
